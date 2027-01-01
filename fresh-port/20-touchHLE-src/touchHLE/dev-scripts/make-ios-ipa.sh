@@ -75,6 +75,21 @@ lipo -create "$APP/$APPNAME.thin" -output "$APP/$APPNAME"
 rm -f "$APP/$APPNAME.thin"
 chmod +x "$APP/$APPNAME"
 
+# 1.5) [Xcode 27 / iOS 27 SDK] 用 iOS27 SDK 编出来的二进制里 LC_BUILD_VERSION.sdk=27.3,
+#      而 SDL2 的 UIKit 后端没适配 UIScene 生命周期 → iOS 26/27 上会被
+#      __UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption 直接 EXC_BREAKPOINT
+#      秒退(app 自己的日志都来不及写)。把 sdk 声明降到 18.0(<26),系统就按旧 SDK app 放行。
+#      必须在 codesign【之前】做(vtool 会让已有签名失效)。minos 保持 15.0。
+#      MW_VTOOL_SDK 可覆盖默认值;设成 keep 则跳过(只是想复现 27 SDK 的行为时用)。
+if [ "${MW_VTOOL_SDK:-18.0}" != "keep" ]; then
+	vtool -set-build-version 2 15.0 "${MW_VTOOL_SDK:-18.0}" -replace -output "$APP/$APPNAME.patched" "$APP/$APPNAME" >/dev/null 2>&1 \
+		&& mv "$APP/$APPNAME.patched" "$APP/$APPNAME" \
+		|| echo "(警告: vtool 降 SDK 失败;若只在 iOS 26/27 上秒退,原因就是这里)"
+	chmod +x "$APP/$APPNAME"
+	echo "--- LC_BUILD_VERSION ---"
+	vtool -show-build "$APP/$APPNAME" | grep -E "platform|minos|sdk" | head -3
+fi
+
 # 2) touchHLE 运行时资源(iOS 上从 .app 根 = SDL base_path 读取)
 cp -R touchHLE_fonts "$APP/"
 if [ "$MODE" = "troll" ]; then
