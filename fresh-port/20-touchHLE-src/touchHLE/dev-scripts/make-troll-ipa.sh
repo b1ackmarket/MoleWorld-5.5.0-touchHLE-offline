@@ -8,6 +8,9 @@
 #   bash dev-scripts/make-troll-ipa.sh [输出目录]
 #   游戏主程序(解包后的 MoleWorld.app)放在仓库根 01-cracked/Payload/MoleWorld.app,
 #   或通过环境变量 MOLE_GAME_APP 指定绝对路径。
+#
+# 注:官方 dev-scripts/make-ios-ipa.sh 现在也支持同样打法(--troll),
+#    两者产物等价;这个脚本保留是因为它多一个"输出目录"参数、方便发版时归位。
 set -euo pipefail
 
 # touchHLE 源码目录(脚本位于 dev-scripts/ 下,上级即源码根)
@@ -79,7 +82,7 @@ cat > "$APP/Info.plist" <<'PLIST'
 	<key>CFBundlePackageType</key>         <string>APPL</string>
 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 	<key>LSRequiresIPhoneOS</key>          <true/>
-	<key>MinimumOSVersion</key>            <string>13.0</string>
+	<key>MinimumOSVersion</key>            <string>15.0</string>
 	<key>UIRequiresFullScreen</key>        <true/>
 	<key>UIFileSharingEnabled</key>        <true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key> <true/>

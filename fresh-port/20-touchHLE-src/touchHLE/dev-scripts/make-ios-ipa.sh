@@ -13,10 +13,39 @@
 #     RUSTC=$SB/rustc $SB/cargo build --release --target aarch64-apple-ios \
 #       --no-default-features --features static,cpu_interpreter --bin touchHLE
 # Then run this from the touchHLE dir: dev-scripts/make-ios-ipa.sh
+#
+# 用法(默认出侧载版,加开关出巨魔版,历史行为不变):
+#   dev-scripts/make-ios-ipa.sh            # 侧载/PlayCover 版:散落 guest dylib + arm64 空 slice
+#   dev-scripts/make-ios-ipa.sh --troll    # 巨魔(TrollStore)版:散落 dylib 清零 + touchHLE_dylibs.zip
+#   dev-scripts/make-ios-ipa.sh --all      # 两个都出
+#
+# 为什么要分两个包:巨魔装 包时会把 bundle 内散落的 Mach-O 精简/重签,armv7 guest 库最后只剩
+# 一个 arm64 空壳(PlayCover 那条空 slice),touchHLE 的 Mach-O 加载器就挑不到 armv6/v7 →
+# 载入 guest 库失败(黑屏/秒退)。所以巨魔版不往 bundle 放散落 dylib,改成把 5 个原始库打成一个
+# touchHLE_dylibs.zip 放 bundle 根,由 paths.rs 的 open_from_dylibs_zip 按 basename 兜底提取
+# (要求 zip 条目名是 basename,下面打 zip 时会校验)。
 set -euo pipefail
 
+# 模式: sideload(默认) / troll / all
+MODE="sideload"
+case "${1:-}" in
+	"") ;;
+	--troll) MODE="troll" ;;
+	--all) MODE="all" ;;
+	*) echo "未知参数: $1 (可用 --troll / --all,不带参数=侧载版)"; exit 1 ;;
+esac
+
 TOUCHHLE_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+# --all 要再调自己一次,先取绝对路径(下一行会 cd,相对路径会失效)
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$TOUCHHLE_DIR"
+
+# --all 就是把这支脚本自己跑两遍(脚本幂等,每次重建 _ios_stage)
+if [ "$MODE" = "all" ]; then
+	"$SELF"
+	"$SELF" --troll
+	exit 0
+fi
 
 EXE="target/aarch64-apple-ios/release/touchHLE"
 GAME_APP="../../01-cracked/Payload/MoleWorld.app"
@@ -24,6 +53,13 @@ ICON_SRC="res/icon.png"
 APPNAME="MoleWorldHD"
 STAGE="_ios_stage"
 APP="$STAGE/Payload/$APPNAME.app"
+
+# 巨魔版单独一个输出名,别把侧载包覆盖掉(两个包结构不同,混用会踩散落库那个坑)
+if [ "$MODE" = "troll" ]; then
+	OUT_IPA="$TOUCHHLE_DIR/摩尔庄园HD-ios-TrollStore.ipa"
+else
+	OUT_IPA="$TOUCHHLE_DIR/摩尔庄园HD.ipa"
+fi
 
 [ -f "$EXE" ] || { echo "缺少 device 可执行文件 $EXE,请先构建"; exit 1; }
 [ -d "$GAME_APP" ] || { echo "缺少游戏 $GAME_APP"; exit 1; }
@@ -41,7 +77,23 @@ chmod +x "$APP/$APPNAME"
 
 # 2) touchHLE 运行时资源(iOS 上从 .app 根 = SDL base_path 读取)
 cp -R touchHLE_fonts "$APP/"
-cp -R touchHLE_dylibs "$APP/"
+if [ "$MODE" = "troll" ]; then
+	# [巨魔] 刻意不把散落 dylib 拷进 bundle:巨魔装包会把散落 Mach-O thin 成 arm64 空壳。
+	# 原始 armv6/v7 库整包进 touchHLE_dylibs.zip,paths.rs 打开散落文件失败时按 basename
+	# 从这个 zip 提取到临时目录(open_from_dylibs_zip),所以条目名必须是 basename。
+	DYLIBS_ZIP="$TOUCHHLE_DIR/$APP/touchHLE_dylibs.zip"
+	rm -f "$DYLIBS_ZIP"
+	for f in touchHLE_dylibs/*.dylib; do
+		( cd touchHLE_dylibs && zip -X -q "$DYLIBS_ZIP" "$(basename "$f")" )
+	done
+	echo "--- touchHLE_dylibs.zip 条目(必须全是 basename,不能带 touchHLE_dylibs/ 前缀) ---"
+	unzip -l "$DYLIBS_ZIP"
+	if unzip -Z1 "$DYLIBS_ZIP" | grep -q '/'; then
+		echo "✗ zip 条目里出现路径分隔符,paths.rs 的 by_name(basename) 会取不到,中止"; exit 1
+	fi
+else
+	cp -R touchHLE_dylibs "$APP/"
+fi
 cp touchHLE_default_options.txt "$APP/"
 
 # 2.5) [PlayCover/Apple Silicon] touchHLE_dylibs 是游戏(被模拟端)用的 ARMv6/v7 guest
@@ -49,13 +101,16 @@ cp touchHLE_default_options.txt "$APP/"
 #      "无法在通用二进制文件中检索到 ARM64 架构"。给每个 guest dylib 追加一个 arm64 空
 #      slice:PlayCover 扫描满意,而 touchHLE 仍从 fat 里挑 armv6/v7 用(libgcc 本就是
 #      多 arm-slice 的 fat、touchHLE 正常加载,证明其 Mach-O 加载器按 arch 选 slice)。
-STUBC="$STAGE/_stub.c"; STUB="$STAGE/_arm64stub.dylib"
-echo 'static int _mw_a64=1; int _mw_a64_keep(void){return _mw_a64;}' > "$STUBC"
-xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 -dynamiclib -o "$STUB" "$STUBC"
-for dylib in "$APP"/touchHLE_dylibs/*.dylib; do
-	lipo "$dylib" "$STUB" -create -output "$dylib.fat" && mv "$dylib.fat" "$dylib"
-done
-rm -f "$STUB" "$STUBC"
+#      [巨魔] 跳过:这一步正是巨魔包的毒源(thin 后只剩那个空 slice)。
+if [ "$MODE" != "troll" ]; then
+	STUBC="$STAGE/_stub.c"; STUB="$STAGE/_arm64stub.dylib"
+	echo 'static int _mw_a64=1; int _mw_a64_keep(void){return _mw_a64;}' > "$STUBC"
+	xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 -dynamiclib -o "$STUB" "$STUBC"
+	for dylib in "$APP"/touchHLE_dylibs/*.dylib; do
+		lipo "$dylib" "$STUB" -create -output "$dylib.fat" && mv "$dylib.fat" "$dylib"
+	done
+	rm -f "$STUB" "$STUBC"
+fi
 
 # 3) 把游戏打成 MoleWorld.ipa(store zip,Payload/MoleWorld.app 结构),放 .app 根;
 #    ios_entry() 读 <bundle>/MoleWorld.ipa,BundleData 直接就地解 zip。
@@ -171,9 +226,12 @@ cat > "$STAGE/entitlements.plist" <<'ENT'
 </dict>
 </plist>
 ENT
-for dylib in "$APP"/touchHLE_dylibs/*.dylib; do
-	codesign --force --sign - "$dylib" 2>/dev/null || echo "  (跳过签名 $dylib:guest dylib,无妨)"
-done
+# 巨魔版 bundle 里没有散落 Mach-O(游戏在 ipa 里、guest 库在 zip 里),只需签主程序
+if [ -d "$APP/touchHLE_dylibs" ]; then
+	for dylib in "$APP"/touchHLE_dylibs/*.dylib; do
+		codesign --force --sign - "$dylib" 2>/dev/null || echo "  (跳过签名 $dylib:guest dylib,无妨)"
+	done
+fi
 # 单条 --deep --entitlements 一次签全:--deep 签嵌套(dylib)+ 主程序,并封 bundle。
 # (entitlements 为空 dict,无 JIT 权限。)避免"先签主程序、再 --deep 整包"把签名覆盖掉。
 codesign --force --deep --sign - --entitlements "$STAGE/entitlements.plist" --generate-entitlement-der "$APP"
@@ -182,9 +240,13 @@ codesign -dv "$APP/MoleWorldHD" 2>&1 | grep -iE "Signature|Identifier|format" | 
 codesign --verify --verbose=2 "$APP/MoleWorldHD" 2>&1 | head -3 && echo "✓ 主程序签名通过" || echo "(verify 警告;ad-hoc 通常仍被 PlayCover 接受)"
 
 # 6) 打包成 IPA(Payload/ -> zip)
-rm -f "$TOUCHHLE_DIR/摩尔庄园HD.ipa"
-( cd "$STAGE" && zip -r -X -q "$TOUCHHLE_DIR/摩尔庄园HD.ipa" Payload )
+rm -f "$OUT_IPA"
+( cd "$STAGE" && zip -r -X -q "$OUT_IPA" Payload )
 rm -rf "$STAGE"
 
-echo "✓ 已生成 $TOUCHHLE_DIR/摩尔庄园HD.ipa"
-ls -la "$TOUCHHLE_DIR/摩尔庄园HD.ipa"
+if [ "$MODE" = "troll" ]; then
+	echo "✓ 已生成巨魔(TrollStore)版 $OUT_IPA"
+else
+	echo "✓ 已生成侧载版 $OUT_IPA"
+fi
+ls -la "$OUT_IPA"
