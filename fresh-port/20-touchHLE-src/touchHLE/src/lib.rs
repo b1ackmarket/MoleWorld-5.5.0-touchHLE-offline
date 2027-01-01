@@ -259,6 +259,10 @@ fn ensure_bundled_moleworld() -> Option<String> {
 /// paths.rs get_macos_bundled_resources_path iOS arm).
 #[cfg(target_os = "ios")]
 pub fn ios_entry() {
+    // [离线弹框修复 2026-10-05 · b1ackmarket 分支保留] 离线单机游玩时游戏连弹多个「无法连接网络」框,
+    // 把标题画面挡在加载前,表现为卡主界面。恢复 v0.0.7 的无打扰行为:所有弹框 show 后约 1 帧自动按索引 0
+    // 关闭(MOLE_ALERT_AUTODISMISS=1)。想改回手动确认,删掉下面这一行重编即可。
+    std::env::set_var("MOLE_ALERT_AUTODISMISS", "1");
     std::panic::set_hook(Box::new(|info| {
         let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
             s
