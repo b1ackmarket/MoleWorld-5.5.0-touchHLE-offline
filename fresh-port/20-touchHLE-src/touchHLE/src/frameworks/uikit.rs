@@ -114,6 +114,21 @@ pub struct State {
 /// (弹框出现前就按下、已交给游戏的)照常交给游戏,不再整包吞掉或整包放行。
 fn route_touch(env: &mut Environment, event: crate::window::Event) {
     // [补完 2026-09-15] 先记账(touch_shadow),再分发。
+    // [2026-10-29 R18-D-2] pump 放到记账之前:原生弹窗弹出前要把游戏手里还按着的手指以取消结束,
+    // 这次刚来的按下游戏还没见过,不能被一起取消。
+    // [2026-10-10 触摸 P0] 同一轮里前一个触摸回调刚 show 的弹框,在下一根手指按下之前先挂上。
+    // -[UIAlertView show] 只入队,覆盖层原来要等下一轮 handle_events 开头的 pump;这一轮 while 循环里已经排队的按下
+    // (卡顿时连点、两指交替点)于是绕过模态直接交给游戏:同一按钮再触发一次排出第二个弹框,或点穿到下面的按钮/建筑。
+    // 真机 show 同步建立弹框窗口,之后按下的触摸都命中弹框。只在按下前补:移动/抬起/取消按 owned_fingers 判归属,
+    // 也免得挂起或打开菜单时的 cancel_tracked_touches 里临时挂出弹框。队列为空时 pump 只读两个字段就返回。
+    if let crate::window::Event::TouchesDown(map) = &event {
+        ui_view::ui_alert_view::pump(env);
+        // [2026-10-29 R18-D-2] 本轮显示过原生弹窗:这次按下归弹框,不交给游戏(仍记账,抬起时照常移除)。
+        if ui_view::ui_alert_view::swallow_down_after_native(env, map) {
+            track_touch_shadow(env, &event);
+            return;
+        }
+    }
     track_touch_shadow(env, &event);
     if let Some(event) = ui_view::ui_alert_view::filter_touch_event(env, event) {
         ui_touch::handle_event(env, event);
@@ -146,6 +161,11 @@ fn track_touch_shadow(env: &mut Environment, event: &crate::window::Event) {
     }
 }
 
+/// [2026-12-24 第二十轮] 还有手指按着(重新排版要等手都抬起)。
+pub(crate) fn any_touch_down(env: &Environment) -> bool {
+    !env.framework_state.uikit.touch_shadow.is_empty()
+}
+
 /// [补完 2026-09-15] 切后台挂起前:把仍按着的手指以取消结束(UITouchPhaseCancelled →
 /// touchesCancelled:withEvent:,与真机来电/切后台时 UIKit 的做法一致)。
 /// 根因:挂起期间真实的抬起事件被丢弃(安卓切走时 SDL 才补发的 FingerUp 也在其中),不收尾的话回来后
@@ -153,7 +173,37 @@ fn track_touch_shadow(env: &mut Environment, event: &crate::window::Event) {
 /// 经 route_touch 发出:系统弹框先收回归它的手指(取消不算点击),其余交给 ui_touch 的
 /// handle_touches_cancelled(含 cocos2d 门控收尾);ui_touch 不认识的手指只记警告、不 panic。
 /// 调用上下文与 route_touch 相同(handle_events 内,可以发 msg_send)。
-fn cancel_tracked_touches(env: &mut Environment, reason: &str) {
+pub(crate) fn cancel_tracked_touches(env: &mut Environment, reason: &str) {
+    let suppressed = match env.window.as_mut() {
+        Some(window) => window.take_slop_suppressed_points(),
+        None => std::collections::HashMap::new(),
+    };
+    cancel_tracked_touches_after(env, reason, suppressed);
+}
+
+/// [2026-11-07 第十九轮 R19-A-2 补全] 同 [cancel_tracked_touches],`suppressed` 由调用方事先从窗口取出
+/// (window.take_slop_suppressed_points;切后台要在 discard_pending_input 清掉起拖状态之前取)。
+/// 取消之前,先把其中已经交给游戏、仍按着的手指被起拖阈值压住的最后一点作为一次移动交给游戏,
+/// 游戏看到原版的「按下 → 移动 → 取消」:列表格子上稍挪一下时切后台、打开修改器菜单或弹出系统原生弹窗,
+/// 不再被 -[CCTableView ccTouchEnded:]@0x91da0(取消经 ccTouchCancelled 转成抬起)当成点了这一格。
+pub(crate) fn cancel_tracked_touches_after(
+    env: &mut Environment,
+    reason: &str,
+    suppressed: std::collections::HashMap<crate::window::FingerId, crate::window::Coords>,
+) {
+    let moves: std::collections::HashMap<_, _> = suppressed
+        .into_iter()
+        .filter(|(finger, _)| env.framework_state.uikit.touch_shadow.contains_key(finger))
+        .collect();
+    if !moves.is_empty() {
+        log!(
+            "[生命周期] {}:先补发 {} 个被起拖阈值压住的移动 {:?}",
+            reason,
+            moves.len(),
+            moves
+        );
+        route_touch(env, crate::window::Event::TouchesMove(moves));
+    }
     let map = std::mem::take(&mut env.framework_state.uikit.touch_shadow);
     if map.is_empty() {
         return;
@@ -175,8 +225,12 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
     use crate::window::Event;
     use crate::window::TextInputEvent;
 
+    crate::mole_host::restart_audio_after_interruption();
+    crate::audio::openal::reopen_lost_devices();
+
     // [扫描修 2026-09-15] F12-1:队首系统弹框还没挂上就在这里挂到 keyWindow
     // (show 时只入队;keyWindow 未建好 / 作弊菜单开着时下一轮再试)。
+    ui_view::ui_alert_view::begin_round(env);
     ui_view::ui_alert_view::pump(env);
 
     // [MoleWorld DIAG] Inject a synthetic tap from /tmp/mole_input so the game
@@ -219,6 +273,21 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
                     );
                 }
             }
+            crate::mole_diag::Inject::Pinch(phase, a, b) => {
+                // [2026-10-05] 两指捏合注入(见 mole_diag 的 pinch 命令)。菜单开着时不发,与单指注入一致。
+                if !crate::mole_menu::is_open() {
+                    let map = std::collections::HashMap::from([
+                        (crate::window::FingerId::Touch(1001), a),
+                        (crate::window::FingerId::Touch(1002), b),
+                    ]);
+                    let event = match phase {
+                        0 => Event::TouchesDown(map),
+                        1 => Event::TouchesMove(map),
+                        _ => Event::TouchesUp(map),
+                    };
+                    route_touch(env, event);
+                }
+            }
             crate::mole_diag::Inject::Up(x, y) => {
                 if !crate::mole_menu::is_open() {
                     route_touch(
@@ -230,11 +299,15 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
                     );
                 }
             }
-            crate::mole_diag::Inject::Suspend(secs) => {
+            crate::mole_diag::Inject::Suspend(secs, canvas) => {
                 // [补完 2026-09-15] 无头验证切后台:走与 Android `Event::AppWillResignActive` 完全相同的
                 // 失活→挂起→激活 路径(ui_application::suspend_app),只是挂起的结束条件换成计时到点
                 // (桌面上没有 SDL 前后台事件)。这里与上面分发触摸同在 run loop 顶部,可以安全发 msg_send。
                 log!("[生命周期] 收到注入命令 suspend {}s", secs);
+                if let Some((w, h)) = canvas {
+                    // 尺寸事件留在队列里,由挂起循环收走,与真机后台开合时一样。
+                    env.on_parent_stack_in_coroutine(move |window, _| window.resize_test_canvas(w, h));
+                }
                 ui_application::suspend_app(
                     env,
                     crate::window::SuspendEnd::Timer(std::time::Duration::from_secs_f32(secs)),
@@ -296,9 +369,17 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
                 // [扫描修 2026-09-15] F12-1:系统弹框显示中先由弹框处理(模态)。
                 route_touch(env, event)
             }
+            // [2026-11-07 第十九轮] 鼠标滚轮/触控板翻列表(见 ui_touch::wheel_scroll_list)。修改器菜单开着、
+            // 自绘弹框(模态)显示中不滚底下的列表。
+            Event::WheelScroll(at, notches) => {
+                if !crate::mole_menu::is_open() && !ui_view::ui_alert_view::overlay_showing(env) {
+                    ui_touch::wheel_scroll_list(env, at, notches);
+                }
+            }
             // [扫描修 2026-09-15] F12-3:桌面窗口最小化/还原(W2 在 window.rs 发出)→ 原版失活/激活回调
             // 与对应通知;不发 DidEnterBackground/WillEnterForeground。细节见 ui_application.rs。
             Event::WindowMinimized => ui_application::handle_window_minimized(env),
+            Event::AppLowMemory => ui_application::handle_memory_warning(env),
             Event::WindowRestored => ui_application::handle_window_restored(env),
             Event::AppWillResignActive => {
                 if ui_application::suspend_on_background(env) {
@@ -310,8 +391,8 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
                     //    模拟器线程停在循环里,不跑 guest、不渲染,不需要额外的 GL 闸门;恢复失败
                     //    (SDL_RENDER_DEVICE_RESET)则存档后退出;
                     // ③ LogoLayer/LoadingScene 场景下不发生命周期回调(原版失活会 exit(0)),只挂起;
-                    // ④ [补完 2026-09-15] 上游说的"音频不暂停":宿主 OpenAL 混音线程不随模拟器线程挂起,
-                    //    挂起前把游戏的 CocosDenshion 静音、回前台再解除(不管发没发回调),循环音效不会在后台一直响。
+                    // ④ 上游说的"音频不暂停":宿主 OpenAL 混音线程不随模拟器线程挂起,挂起前停掉全部播放设备、
+                    //    回前台再恢复(不管发没发回调),循环音效不会在后台一直响。
                     // 挂起期间系统要结束应用(SDL_APP_TERMINATING / SDL_QUIT)→ 走 exit,先发失活 + 终止落盘。
                     // 流程、四个回调的反汇编依据与取舍见 ui_application::suspend_app。
                     log!("Handling app-will-resign-active event: suspending until foreground.");

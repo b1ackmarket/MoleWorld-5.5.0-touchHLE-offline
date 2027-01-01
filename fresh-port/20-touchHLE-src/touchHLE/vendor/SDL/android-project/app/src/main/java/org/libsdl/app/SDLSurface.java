@@ -47,6 +47,11 @@ public class SDLSurface extends SurfaceView implements SurfaceHolder.Callback,
 
         setFocusable(true);
         setFocusableInTouchMode(true);
+        if (Build.VERSION.SDK_INT >= 26 /* Android 8.0 (O) */) {
+            // [MoleWorld] 系统会给「不是用手指点到、却拿到焦点」的控件盖一层半透明的黑。接着实体键盘、手柄打完字收起输入框,
+            // 焦点回到这里,整个游戏画面就一直暗一截。
+            setDefaultFocusHighlightEnabled(false);
+        }
         requestFocus();
         setOnKeyListener(this);
         setOnTouchListener(this);
@@ -272,6 +277,12 @@ public class SDLSurface extends SurfaceView implements SurfaceHolder.Callback,
                         // see the documentation of getPressure(i)
                         p = 1.0f;
                     }
+                    // [MoleWorld 2026-12-13 第十九轮补查 R19X-C1] 安卓 13 起,多指时系统只撤销其中一根手指(防误触判定掌缘、
+                    // 握持的拇指)用的是 ACTION_POINTER_UP 加 FLAG_CANCELED(0x20,API 33;compileSdk 31 没有这个常量),
+                    // 不是整组的 ACTION_CANCEL。照下面 ACTION_CANCEL 的约定把压力填 -1,touchHLE 见负压力的抬起改成取消。
+                    if (action == MotionEvent.ACTION_POINTER_UP && (event.getFlags() & 0x20) != 0) {
+                        p = -1.0f;
+                    }
                     SDLActivity.onNativeTouch(touchDevId, pointerFingerId, action, x, y, p);
                     break;
 
@@ -280,12 +291,12 @@ public class SDLSurface extends SurfaceView implements SurfaceHolder.Callback,
                         pointerFingerId = event.getPointerId(i);
                         x = event.getX(i) / mWidth;
                         y = event.getY(i) / mHeight;
-                        p = event.getPressure(i);
-                        if (p > 1.0f) {
-                            // may be larger than 1.0f on some devices
-                            // see the documentation of getPressure(i)
-                            p = 1.0f;
-                        }
+                        // [MoleWorld 2026-10-10 触摸 P0] 系统取消(手势导航返回、防误触、系统接管触摸)以前当成普通抬起,
+                        // touchHLE 把它交给游戏变成一次点击(起拖容差还会把它吸回按下点),误点到边缘的按钮/建筑。
+                        // SDL 的 C 层没有取消事件(Android_OnTouch 只认按下/移动/抬起),这里仍发抬起,但压力填 -1 作为
+                        // 取消标记:SDL_SendTouch 生成 FINGERUP 时原样带上压力,touchHLE 的 window.rs 见到负压力的抬起
+                        // 就改为 TouchesCancel(UIKit touchesCancelled,不触发点击)。正常抬起的压力恒为非负。
+                        p = -1.0f;
                         SDLActivity.onNativeTouch(touchDevId, pointerFingerId, MotionEvent.ACTION_UP, x, y, p);
                     }
                     break;
@@ -302,9 +313,11 @@ public class SDLSurface extends SurfaceView implements SurfaceHolder.Callback,
     public void enableSensor(int sensortype, boolean enabled) {
         // TODO: This uses getDefaultSensor - what if we have >1 accels?
         if (enabled) {
+            // [MoleWorld 2026-12-24 省电] 这个监听器全程开着,只用来发现屏幕转了 180 度;游戏读加速度走原生传感器接口。
+            // 每秒醒 5 次就够,不用 SENSOR_DELAY_GAME 的 50 次。
             mSensorManager.registerListener(this,
                             mSensorManager.getDefaultSensor(sensortype),
-                            SensorManager.SENSOR_DELAY_GAME, null);
+                            SensorManager.SENSOR_DELAY_NORMAL, null);
         } else {
             mSensorManager.unregisterListener(this,
                             mSensorManager.getDefaultSensor(sensortype));

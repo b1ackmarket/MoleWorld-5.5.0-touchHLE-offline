@@ -18,7 +18,6 @@ use crate::mem::{ConstPtr, MutPtr, Ptr};
 use crate::objc::{autorelease, id, msg_send, nil, release, retain, SEL};
 use crate::Environment;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -203,6 +202,8 @@ static ISLAND_TICK_RUNNING: AtomicBool = AtomicBool::new(false);
 /// [2026-09-16 黄金岛审查修 I5-01] 岛农场任务 4「雇一只摩尔」的完成信号本次进岛是否已补发(一次性)。
 /// 进岛(loadNewScene:10)时清零,补发成功后置位,避免每拍重发。
 static ISLAND_QUEST4_SENT: AtomicBool = AtomicBool::new(false);
+/// [2026-12-13] 进岛后要清一次建造商店单例(见 island_purge_village_store)。loadNewScene:10 置位,岛节拍里消费。
+static ISLAND_STORE_PURGE_PENDING: AtomicBool = AtomicBool::new(false);
 /// [审计修] 岛存档正在落盘(island_flush 内部会调 saveUserinfoToLocal 等,别让它们反过来置脏形成 1.5s 循环)。
 static ISLAND_FLUSHING: AtomicBool = AtomicBool::new(false);
 /// [审计修] 进岛加载中:[LoadingManager enterLoadingWithDelegate:nextSceneId:10] 起,到 [SceneMannager loadNewScene:10] 止。
@@ -310,14 +311,6 @@ static LAST_RTT_MS: AtomicU32 = AtomicU32::new(0);
 /// whether the server's 1001 map unarchives to a non-empty dict in THIS unarchiver (#2).
 static LAST_MAP_COUNT: AtomicI32 = AtomicI32::new(-99);
 
-/// [MoleWorld iOS · P0 返回主村空村] 首次进村时 -[GameManager loadMapFromData:] 拿到的那个
-/// **地图数据字典**的 guest 指针(实测 0x30017440,count=7)。返回主村时同一个指针的 count 变成 0
-/// (被原地清空)→ -[GameManager loadMapFromData:selector:mapData:forNPC:] 在 0x20b16 处
-/// `count==0` 早退 → 一个地图对象都不加载 → 只剩背景。记住它以便(a)追踪谁清空的、(b)拦住清空。
-/// [同步 iOS 2026-09-24] 只在 iOS 记录(intercept 里 #[cfg(target_os = "ios")] 那一块);桌面恒为 0,
-/// messages.rs 按它保护地图字典的那条在桌面永不命中。
-#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
-pub static MAPDATA_PTR: AtomicU32 = AtomicU32::new(0);
 /// The HUD must NOT msg_send during the connect window (state 4/6) — doing so starved the run-loop
 /// and dropped the cf_stream Open event. STATE_IS_7 (set by the changeStateTo: hook) gates HUD
 /// startup to AFTER the connection is up; HUD_TIMER_SET latches a 1s self-rescheduling tick that
@@ -351,9 +344,125 @@ fn online_login_mimi(env: &Environment) -> Option<u32> {
     if !env.options.network_access {
         return None;
     }
-    std::env::var("MOLE_MIMI")
+    let env_mimi = std::env::var("MOLE_MIMI")
         .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    if account_menu_mode() {
+        // [2026-10-05 伪原版登录] 账号菜单模式:启动器指定的号优先,否则用上次在账号菜单登录成功后记住的号;
+        // 都没有则 0 —— 不自动登录,停在标题画面等玩家点「切换账号」选号。
+        return Some(env_mimi.or_else(|| remembered_account().map(|(u, _)| u)).unwrap_or(0));
+    }
+    env_mimi
+}
+
+/// [2026-10-05 伪原版登录] 账号菜单里登录成功的账号记在用户数据目录(相当于原版存进钥匙串的「记住米米号和密码」),
+/// 下次启动直接用它登录。格式两行:米米号、密码。原版钥匙串存的同样是明文密码。
+const ONLINE_ACCOUNT_FILE: &str = "mole_online_account.txt";
+static REMEMBERED: Mutex<Option<Option<(u32, String)>>> = Mutex::new(None);
+
+fn remembered_account() -> Option<(u32, String)> {
+    let mut g = REMEMBERED.lock().unwrap();
+    if g.is_none() {
+        let path = crate::paths::user_data_base_path().join(ONLINE_ACCOUNT_FILE);
+        let v = std::fs::read_to_string(path).ok().and_then(|t| {
+            let mut it = t.lines();
+            let uid = it.next()?.trim().parse::<u32>().ok().filter(|&u| u != 0)?;
+            Some((uid, it.next().unwrap_or("").to_string()))
+        });
+        *g = Some(v);
+    }
+    g.clone().flatten()
+}
+
+fn remember_account(uid: u32, pwd: &str) {
+    if remembered_account().is_some_and(|(u, p)| u == uid && p == pwd) {
+        return; // 没变就不重写
+    }
+    let path = crate::paths::user_data_base_path().join(ONLINE_ACCOUNT_FILE);
+    let tmp = path.with_extension("tmp");
+    let ok = std::fs::write(&tmp, format!("{uid}\n{pwd}\n")).is_ok() && std::fs::rename(&tmp, &path).is_ok();
+    *REMEMBERED.lock().unwrap() = Some(Some((uid, pwd.to_string())));
+    log!("[MOLECHEAT] 账号菜单模式:记住账号 米米号={uid}({})", if ok { "已写入" } else { "写入失败,仅本次有效" });
+}
+
+/// 武装合成登录(下一帧起由 fire_online_login 两阶段连接并发登录包):记下米米号与密码(启动器的优先,否则记住的),
+/// 开庄园持久化补丁(NOP saveMapData 第4道闸),让活图能整包上传。
+fn arm_online_login(mimi: u32) {
+    if LOGIN_ARMED.swap(true, O) {
+        return;
+    }
+    LOGIN_MIMI.store(mimi, O);
+    let boot_pwd = std::env::var("MOLE_PASSWORD")
+        .ok()
+        .or_else(|| remembered_account().filter(|(u, _)| *u == mimi).map(|(_, p)| p));
+    LOGIN_PWD.with(|c| *c.borrow_mut() = boot_pwd);
+    MAP_SYNC_PATCH.store(true, O);
+    CRACK_PATCHES_DIRTY.store(true, O);
+}
+
+/// [2026-10-05 伪原版登录] 淘米账号模块的钥匙串(TMA_SSKeychain,touchHLE 里是假类)在用户数据目录落成一个小文件:
+/// 每行「账号\t值」(值里的 \\、\t、\n 转义)。原版登录成功时 setPassword:forService:account: 存
+/// 「密码@NickName:昵称@IconIdex:头像」(账号 = 米米号)与设备绑定号(账号 9999),打开账号菜单时
+/// passwordForService:account: 取出来静默登录——有了它菜单里才是「你好, 昵称 <米米号>」,修改密码、快速登录才可用。
+const KEYCHAIN_FILE: &str = "mole_keychain.txt";
+static KEYCHAIN: Mutex<Option<Vec<(String, String)>>> = Mutex::new(None);
+
+fn kc_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n")
+}
+
+fn kc_unescape(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some('t') => o.push('\t'),
+                Some('n') => o.push('\n'),
+                Some(x) => o.push(x),
+                None => {}
+            }
+        } else {
+            o.push(c);
+        }
+    }
+    o
+}
+
+fn keychain_with<R>(f: impl FnOnce(&mut Vec<(String, String)>) -> R) -> R {
+    let mut g = KEYCHAIN.lock().unwrap();
+    if g.is_none() {
+        let path = crate::paths::user_data_base_path().join(KEYCHAIN_FILE);
+        let v = std::fs::read_to_string(path)
+            .map(|t| {
+                t.lines()
+                    .filter_map(|l| l.split_once('\t'))
+                    .map(|(a, v)| (kc_unescape(a), kc_unescape(v)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        *g = Some(v);
+    }
+    f(g.as_mut().unwrap())
+}
+
+fn keychain_save(items: &[(String, String)]) {
+    let path = crate::paths::user_data_base_path().join(KEYCHAIN_FILE);
+    let tmp = path.with_extension("tmp");
+    let body: String = items
+        .iter()
+        .map(|(a, v)| format!("{}\t{}\n", kc_escape(a), kc_escape(v)))
+        .collect();
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// 游戏服登录用的密码明文:本次登录记下的(账号菜单里输入的 / 记住的)优先,否则启动器的 MOLE_PASSWORD。
+fn login_password() -> Option<String> {
+    LOGIN_PWD
+        .with(|c| c.borrow().clone())
+        .or_else(|| std::env::var("MOLE_PASSWORD").ok())
 }
 
 // ===== ACCOUNT-MENU MODE: 让 touchHLE 也弹出原版账号管理菜单(切换账号)=====
@@ -389,9 +498,18 @@ static PASSPORT_RESP: Mutex<Vec<(u32, Vec<u8>)>> = Mutex::new(Vec::new());
 /// 最近一次 TMAHttpManager sendRequest: 的命令字(reqID)。touchHLE 模拟原版 ASI 请求构建残缺
 /// (postData 丢了 service/extra_data 等字段),故 reqID 从 sendRequest: 参数直取,代理时据此构造 body。
 static PENDING_REQID: AtomicU32 = AtomicU32::new(0);
+/// [2026-10-05 伪原版登录] 原版淘米请求逐个 -[TMA_ASIFormDataRequest setPostValue:forKey:] 填表单(service、user_id、
+/// passwd、extra_data、udid、sign…)。touchHLE 下 postData 拼不完整,所以在这里按请求对象记下每个键值,代理时原样转发:
+/// 服务端拿到的就是原版客户端真正发出的字段(玩家在账号菜单里输入的米米号、按原版算好的密码哈希、带请求计数的 extra_data)。
+static PASSPORT_FIELDS: Mutex<Vec<(u32, Vec<(String, String)>)>> = Mutex::new(Vec::new());
 /// 玩家点了"切换账号"(showAccountManagerViewWithDelegate:)后置真。只代理这之后的 passport;
 /// 进村后 app 自动发的 autoLogin(走静默登录分支 onLoginRequestFinishWithStatusCode,touchHLE 缺桩 null deref)不碰。
 static MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// [2026-10-05 伪原版登录] 已对主菜单派发过 showLoginView(玩家要选号)。establishConnection 的 isReachable 置位
+/// 只在这之后(或已登录)才做;连接本身在选号前由「暂不连接游戏服」拦下,不会以游客(米米号 0)身份登录。
+static MENU_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// 上一次原版登录回调的米米号:换了号才允许用空密码覆盖本次登录密码。
+static LOGIN_MIMI_PREV: AtomicU32 = AtomicU32::new(0);
 /// [扫描修 2026-09-15] F11-1 账号菜单模式:主菜单「切换账号」被拦下后锁存的 MainMenuScene 指针(0 = 无待办)。
 /// 由 drawScene/mainLoop 钩子的寄存器恢复安全区消费(发原版 showLoginView),绝不在按钮回调栈里内联派发。
 static PENDING_SHOW_LOGIN: AtomicU32 = AtomicU32::new(0);
@@ -401,6 +519,19 @@ static CHANGEID_HINT_SHOWN: AtomicBool = AtomicBool::new(false);
 static AUTH_FAIL_HINT_PENDING: AtomicBool = AtomicBool::new(false);
 /// [扫描修 2026-09-15] F11-4 112 提示本进程已弹过。密码错时原版会反复重连重登、反复收到 112,只提示一次防刷屏。
 static AUTH_FAIL_HINT_SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// application/x-www-form-urlencoded 编码(字母数字与 -_.~ 原样,其余 %XX)。
+fn form_escape(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            o.push(b as char);
+        } else {
+            o.push_str(&format!("%{b:02X}"));
+        }
+    }
+    o
+}
 
 /// passport 私服端点:连私服 host 的明文 HTTP 端口,发 Host: account-mapi.61.com 让反代路由到 web passport。
 /// MOLE_PASSPORT 覆盖 connect host:port(默认 MOLE_SERVER 的 host + 80 = Caddy 的 http://account-mapi.61.com 块)。
@@ -548,14 +679,36 @@ fn passport_proxy_enqueue(env: &mut Environment, req: id) -> bool {
     // 改用 sendRequest: 抓到的 reqID + 登录米米号自己构造最小 passport body:
     //   service=reqID(服务端按它路由)、user_id/userid=米米号(1012 回显要与请求一致)、
     //   extra_data=reqID(客户端 requestFinish: 算 extra_data%65535=reqID 路由;reqID<65535 故就是 reqID)。
-    let reqid = PENDING_REQID.load(O);
+    let fields: Option<Vec<(String, String)>> = {
+        let mut f = PASSPORT_FIELDS.lock().unwrap();
+        let pos = f.iter().position(|(r, _)| *r == req.to_bits());
+        pos.map(|i| f.remove(i).1)
+    };
+    let real = fields.as_ref().is_some_and(|f| f.iter().any(|(k, _)| k == "service"));
+    let reqid = match &fields {
+        Some(f) if real => f
+            .iter()
+            .find(|(k, _)| k == "service")
+            .and_then(|(_, v)| v.parse::<u32>().ok())
+            .unwrap_or(0),
+        _ => PENDING_REQID.load(O),
+    };
     if reqid == 0 {
         log!("[MOLECHEAT] passport 代理: 未捕获 reqID,放弃代理放行");
         return false;
     }
     let mimi = LOGIN_MIMI.load(O);
-    let body =
-        format!("service={reqid}&user_id={mimi}&userid={mimi}&extra_data={reqid}").into_bytes();
+    let body = match &fields {
+        // 原样转发原版表单(键值按原版顺序,值做表单编码)。
+        Some(f) if real => f
+            .iter()
+            .map(|(k, v)| format!("{}={}", form_escape(k), form_escape(v)))
+            .collect::<Vec<_>>()
+            .join("&")
+            .into_bytes(),
+        // 没抓到表单(旧路径):按 reqID + 登录米米号拼最小 body。
+        _ => format!("service={reqid}&user_id={mimi}&userid={mimi}&extra_data={reqid}").into_bytes(),
+    };
     let del_sel = env
         .objc
         .register_host_selector("delegate".to_string(), &mut env.mem);
@@ -564,7 +717,18 @@ fn passport_proxy_enqueue(env: &mut Environment, req: id) -> bool {
     let req_r = retain(env, req);
     let del_r = retain(env, delegate);
     let (host, port) = passport_endpoint();
-    let preview: String = String::from_utf8_lossy(&body[..body.len().min(140)]).into_owned();
+    let preview: String = {
+        let txt = String::from_utf8_lossy(&body).into_owned();
+        let masked: Vec<String> = txt
+            .split('&')
+            .map(|kv| match kv.split_once('=') {
+                Some((k, _)) if k.contains("passwd") || k == "sign" => format!("{k}=***"),
+                _ => kv.to_string(),
+            })
+            .collect();
+        let j = masked.join("&");
+        j.chars().take(220).collect()
+    };
     log!(
         "[MOLECHEAT] passport 代理: {} ({}B) -> {}:{} body={:?}",
         url,
@@ -573,7 +737,7 @@ fn passport_proxy_enqueue(env: &mut Environment, req: id) -> bool {
         port,
         preview
     );
-    let resp: Arc<Mutex<Option<Option<Vec<u8>>>>> = if reqid == 1012 {
+    let resp: Arc<Mutex<Option<Option<Vec<u8>>>>> = if reqid == 1012 && !real {
         // ★autoLogin(1012)直接合成 status_code:1011:客户端 requestFinish: 走 case 1011 →
         //   [viewController showAccountManagerView] 弹账号菜单,绕过 status_code:0 走的
         //   onLoginRequestFinishWithStatusCode(touchHLE 缺桩 → null-page 崩)。
@@ -582,7 +746,8 @@ fn passport_proxy_enqueue(env: &mut Environment, req: id) -> bool {
         log!("[MOLECHEAT] passport 1012 → 合成 status_code:1011(直接弹账号菜单,绕静默登录崩溃路径)");
         Arc::new(Mutex::new(Some(Some(json.into_bytes()))))
     } else {
-        // 其它 reqID(1004 换号输框 / 1006 / 1008 邮箱...)走真代理到私服。
+        // 抓到原版表单的(账号菜单里玩家输入的登录、换号、改密码…)与其它 reqID 都走真代理到私服,
+        // 1012 由服务端验密,回包原样喂回原版 requestFinish:。
         let r: Arc<Mutex<Option<Option<Vec<u8>>>>> = Arc::new(Mutex::new(None));
         let rc = r.clone();
         std::thread::spawn(move || {
@@ -682,7 +847,7 @@ fn fire_online_login(env: &mut Environment) {
         }
         LOGIN_PKT_SENT.store(true, O);
         let mimi = LOGIN_MIMI.load(O);
-        let pwd = std::env::var("MOLE_PASSWORD").unwrap_or_default();
+        let pwd = login_password().unwrap_or_default();
         fire_passport_unload(env, scene, mimi, &pwd);
         log!(
             "[MOLECHEAT] 在线:phase2 原生 passport 回调@state4(挂 delegateLoginMainMenu + 发原生登录),米米号={}",
@@ -801,8 +966,8 @@ fn fire_online_login(env: &mut Environment) {
             .register_host_selector("setUserId:".to_string(), &mut env.mem);
         let _: () = msg_send(env, (uinfo, set_uid, mimi));
     }
-    // TaomeeUserInfo{米米号, MOLE_PASSWORD} — password fallback for the sendType-3 login builder.
-    let pwd = std::env::var("MOLE_PASSWORD").unwrap_or_default();
+    // TaomeeUserInfo{米米号, 密码} — password fallback for the sendType-3 login builder.
+    let pwd = login_password().unwrap_or_default();
     let tui_cls = env.objc.get_known_class("TaomeeUserInfo", &mut env.mem);
     let alloc_s = env
         .objc
@@ -841,7 +1006,7 @@ fn fire_online_login(env: &mut Environment) {
     // onLoginMainMenuCommandReceived: → onButtonPlaySelected:→OnLoginOk→showWithTarget:4 → village.
     // (connect2Server is a FriendsVillageLayer helper; it set delegateGameData but NOT the scene's
     // armed flag / delegateLoginMainMenu, which is why hand-wiring those looped — RE-confirmed.)
-    let pwd_unload = std::env::var("MOLE_PASSWORD").unwrap_or_default();
+    let pwd_unload = login_password().unwrap_or_default();
     fire_passport_unload(env, scene, mimi, &pwd_unload);
     log!(
         "[MOLECHEAT] 在线:phase1 原生 passport 回调(冷态 arm 场景 + establishConnection),米米号={}",
@@ -1145,6 +1310,13 @@ fn load_island_map(env: &mut Environment) -> bool {
         island_note_load_failure(env, path, ISLAND_FILE_MAP, "island_map.dat");
         return false;
     }
+    // 旧档可能把布局写成数组。数组也有 count，且兼容层会将字典查询当作空结果，
+    // 进岛后第一次自动保存就会用空船表覆盖原进度。先保护原档，再交给默认岛流程。
+    if !crate::mole_items::is_kind_of(env, loaded, "NSDictionary") {
+        log!("[MOLECHEAT] island: island_map.dat 布局根对象不是字典，按坏档处理");
+        island_note_load_failure(env, path, ISLAND_FILE_MAP, "island_map.dat");
+        return false;
+    }
     island_note_load_ok(ISLAND_FILE_MAP);
     let count_s = env
         .objc
@@ -1178,6 +1350,51 @@ fn load_island_map(env: &mut Environment) -> bool {
         .register_host_selector("setMapData:".to_string(), &mut env.mem);
     let _: () = msg_send(env, (nsd, set_s, loaded));
     log!("[MOLECHEAT] island: 读到持久化布局 island_map.dat(count={}),跳过默认岛", cnt);
+    true
+}
+
+/// 只有布局缺失、船或贝壳树旧档仍留在原位时才需要备份。默认岛首次写出布局后，
+/// 下次进岛会解除本次保留，按新布局改写旧档。先留一份原件，原路径仍供旧岛恢复使用。
+fn backup_unpaired_island_files(env: &mut Environment, map_path: id) -> bool {
+    use crate::fs::GuestPath;
+    let held = ISLAND_HOLD_BITS.load(O) & (ISLAND_FILE_SHIPS | ISLAND_FILE_SHELLTREE);
+    if held == 0 || guest_file_exists(env, map_path) {
+        return true;
+    }
+    for (bit, name) in [(ISLAND_FILE_SHIPS, "island_ships.dat"), (ISLAND_FILE_SHELLTREE, SHELLTREE_FILE)] {
+        if held & bit == 0 {
+            continue;
+        }
+        let path = island_data_path(env, name);
+        if path == nil {
+            return false;
+        }
+        let src = crate::frameworks::foundation::ns_string::to_rust_string(env, path).into_owned();
+        let src_path = GuestPath::new(&src);
+        if !env.fs.exists(src_path) {
+            continue;
+        }
+        let Ok(bytes) = env.fs.read(src_path) else {
+            return false;
+        };
+        // 布局写盘失败后的重试可以复用相同副本。已有备份内容不同就另存，绝不覆盖。
+        for n in 0u32.. {
+            let dst = format!("{}.orphan-{}", src, n);
+            let dest = GuestPath::new(&dst);
+            if env.fs.exists(dest) {
+                if env.fs.read(dest).as_ref() == Ok(&bytes) {
+                    break;
+                }
+                continue;
+            }
+            if env.fs.write_atomic(dest, &bytes).is_err() || env.fs.read(dest).as_ref() != Ok(&bytes) {
+                log!("[MOLECHEAT] island: {} 旧档备份失败，暂缓写入默认岛布局", name);
+                return false;
+            }
+            log!("[MOLECHEAT] island: 已保留原档 {}.orphan-{}", name, n);
+            break;
+        }
+    }
     true
 }
 
@@ -1237,7 +1454,7 @@ fn save_island_map(env: &mut Environment) -> Option<String> {
     let write_s = env
         .objc
         .register_host_selector("writeToFile:atomically:".to_string(), &mut env.mem);
-    let ok: bool = msg_send(env, (data, write_s, path, true));
+    let ok: bool = backup_unpaired_island_files(env, path) && msg_send(env, (data, write_s, path, true));
     if ok {
         log_dbg!("[MOLECHEAT] island: 存盘 island_map.dat(count={} ok={})", cnt, ok);
     } else {
@@ -1445,29 +1662,8 @@ fn save_island_fragments(env: &mut Environment) -> Option<String> {
 /// [2026-09-24 第四轮 K10 I5-03/I5-2/I4-01] 原版与离线都来自咖啡任务 16/17(离线任务链已复活,见 island_cafe_restore_and_offer),
 ///   领奖时经 addNewObject2Map:gift: 0x25c5b4 进 mapFragments_,本函数照常恢复。
 fn load_island_fragments(env: &mut Environment) {
-    let path = island_data_path(env, "island_fragments.dat");
-    if path == nil {
-        return;
-    }
-    let unarch_cls = env.objc.get_known_class("NSKeyedUnarchiver", &mut env.mem);
-    if unarch_cls == nil {
-        return;
-    }
-    let unarch_s = env
-        .objc
-        .register_host_selector("unarchiveObjectWithFile:".to_string(), &mut env.mem);
-    let loaded: id = msg_send(env, (unarch_cls, unarch_s, path));
-    if loaded == nil {
-        // [深扫修 2026-09-11] #7 区分无档/坏档(坏档隔离或禁止覆盖)。
-        island_note_load_failure(env, path, ISLAND_FILE_FRAGMENTS, "island_fragments.dat");
-        return;
-    }
-    island_note_load_ok(ISLAND_FILE_FRAGMENTS);
-    let cnt_s = env
-        .objc
-        .register_host_selector("count".to_string(), &mut env.mem);
-    let n: crate::mem::GuestUSize = msg_send(env, (loaded, cnt_s));
-    if n == 0 {
+    let entries = island_read_list(env, "island_fragments.dat", ISLAND_FILE_FRAGMENTS, "NSNumber");
+    if entries.is_empty() {
         return;
     }
     let nsd_cls = env.objc.get_known_class("NewSceneData", &mut env.mem);
@@ -1488,9 +1684,6 @@ fn load_island_fragments(env: &mut Environment) {
     if frags == nil {
         return;
     }
-    let oai = env
-        .objc
-        .register_host_selector("objectAtIndex:".to_string(), &mut env.mem);
     let has_s = env
         .objc
         .register_host_selector("containsObject:".to_string(), &mut env.mem);
@@ -1498,11 +1691,7 @@ fn load_island_fragments(env: &mut Environment) {
         .objc
         .register_host_selector("addObject:".to_string(), &mut env.mem);
     let mut restored = 0i32;
-    for i in 0..n {
-        let num: id = msg_send(env, (loaded, oai, i));
-        if num == nil {
-            continue;
-        }
+    for num in entries {
         let dup: bool = msg_send(env, (frags, has_s, num));
         if !dup {
             let _: () = msg_send(env, (frags, add_s, num));
@@ -1628,7 +1817,7 @@ fn cafe_ordered_pick(taken: &[i32]) -> Vec<i32> {
 /// 读活表里的任务号:已接/待领奖是字典(notifyQuestId),已完成是 NSNumber。
 fn cafe_live_ids(env: &mut Environment, arr: id, dict_elems: bool) -> Vec<i32> {
     let mut out = Vec::new();
-    for o in cafe_array_items(env, arr) {
+    for o in island_array_items(env, arr) {
         let q = if dict_elems {
             cafe_entry_id(env, o)
         } else {
@@ -1642,7 +1831,7 @@ fn cafe_live_ids(env: &mut Environment, arr: id, dict_elems: bool) -> Vec<i32> {
 }
 
 /// NSArray 的全部元素;不是数组(含 nil)返回空。
-fn cafe_array_items(env: &mut Environment, arr: id) -> Vec<id> {
+fn island_array_items(env: &mut Environment, arr: id) -> Vec<id> {
     if arr == nil || !crate::mole_items::is_kind_of(env, arr, "NSArray") {
         return Vec::new();
     }
@@ -1734,14 +1923,12 @@ fn island_cafe_restore_and_offer(env: &mut Environment) {
     // 当天任务池的日期与位图:只信档里的(无档/坏档 = 0 → 按今天重新选,见下半段)。
     let mut offer_day = 0u32;
     let mut offer_mask = 0u32;
-    if root != nil && !crate::mole_items::is_kind_of(env, root, "NSDictionary") {
-        log!("[MOLECHEAT] island: island_cafe.dat 根对象不是字典,按无档处理(不动内存里的咖啡任务表)");
-    } else if root != nil {
+    if root != nil {
         let now = now_cf_secs().max(0.0);
         let dv = cafe_dict_get(env, root, "day");
         offer_day = cafe_int(env, dv).filter(|&v| v > 0).map_or(0, |v| v as u32);
         let offered = cafe_dict_get(env, root, "offered");
-        for o in cafe_array_items(env, offered) {
+        for o in island_array_items(env, offered) {
             if let Some(q) = cafe_int(env, o) {
                 if (1..=CAFE_QUEST_MAX_ID).contains(&q) {
                     offer_mask |= 1u32 << q;
@@ -1763,7 +1950,7 @@ fn island_cafe_restore_and_offer(env: &mut Environment) {
         // 已完成
         let mut fin_ids: Vec<i32> = Vec::new();
         let fin_arr = cafe_dict_get(env, root, "finished");
-        for o in cafe_array_items(env, fin_arr) {
+        for o in island_array_items(env, fin_arr) {
             if let Some(q) = cafe_int(env, o) {
                 if (1..=CAFE_QUEST_MAX_ID).contains(&q) && !fin_ids.contains(&q) {
                     fin_ids.push(q);
@@ -1774,7 +1961,7 @@ fn island_cafe_restore_and_offer(env: &mut Environment) {
         let mut unr_entries: Vec<(i32, Vec<i32>)> = Vec::new();
         let mut dropped = 0u32;
         let unr_arr = cafe_dict_get(env, root, "unreward");
-        for o in cafe_array_items(env, unr_arr) {
+        for o in island_array_items(env, unr_arr) {
             let Some(q) = cafe_entry_id(env, o) else {
                 dropped += 1;
                 continue;
@@ -1784,7 +1971,7 @@ fn island_cafe_restore_and_offer(env: &mut Environment) {
                 continue;
             }
             let list = cafe_dict_get(env, o, "unrewardObjectsListArr");
-            let items = cafe_array_items(env, list);
+            let items = island_array_items(env, list);
             let mut objs: Vec<i32> = Vec::with_capacity(items.len());
             for it in items {
                 if let Some(v) = cafe_int(env, it) {
@@ -1804,7 +1991,7 @@ fn island_cafe_restore_and_offer(env: &mut Environment) {
         let mut acc_entries: Vec<(i32, i32)> = Vec::new();
         let mut clamped = 0u32;
         let acc_arr = cafe_dict_get(env, root, "accepted");
-        for o in cafe_array_items(env, acc_arr) {
+        for o in island_array_items(env, acc_arr) {
             let Some(q) = cafe_entry_id(env, o) else {
                 dropped += 1;
                 continue;
@@ -2072,7 +2259,7 @@ fn island_cafe_ff(env: &mut Environment, secs: f64) {
         return;
     }
     let acc_arr = cafe_dict_get(env, root, "accepted");
-    let items = cafe_array_items(env, acc_arr);
+    let items = island_array_items(env, acc_arr);
     if items.is_empty() {
         return;
     }
@@ -3078,10 +3265,6 @@ fn island_misc_restore(env: &mut Environment) {
     }
     let dict_cls = env.objc.get_known_class("NSDictionary", &mut env.mem);
     let num_cls = env.objc.get_known_class("NSNumber", &mut env.mem);
-    if !island_misc_is_kind(env, root, dict_cls) {
-        log!("[MOLECHEAT] island: island_misc.dat 根对象不是字典,忽略(下次落盘按当前进度重写)");
-        return;
-    }
     let ofk = island_sel(env, "objectForKey:");
     let cnt_s = island_sel(env, "count");
     let oai_s = island_sel(env, "objectAtIndex:");
@@ -3613,7 +3796,6 @@ fn island_shelltree_load(env: &mut Environment) {
         return; // 无档(或坏档已由 island_sidecar_load 隔离/保护):按新树处理
     }
     let Some((mut bc, mut gv)) = island_shelltree_read(env, root) else {
-        log!("[MOLECHEAT] island: island_shelltree.dat 根对象不是字典,按无档处理(下次落盘覆盖)");
         return;
     };
     let now = now_cf_secs();
@@ -4196,32 +4378,18 @@ fn save_island_ships(env: &mut Environment) -> Option<String> {
 /// [审计修 2026-09-11] 读回 island_ships.dat,在建筑实例化(loadNewScene: → loadMapFromData:forNPC:)之前回填到
 /// [NewSceneData mapData] 里的同一批 TMMapData 对象上(setMapData: 是浅 mutableCopy,对象同源,直接发 setter 即生效)。
 fn load_island_ships(env: &mut Environment) {
-    let path = island_data_path(env, "island_ships.dat");
-    if path == nil {
+    let entries = island_read_list(env, "island_ships.dat", ISLAND_FILE_SHIPS, "NSDictionary");
+    if entries.is_empty() {
         return;
     }
-    let unarch_cls = env.objc.get_known_class("NSKeyedUnarchiver", &mut env.mem);
-    let unarch_s = island_sel(env, "unarchiveObjectWithFile:");
-    let arr: id = msg_send(env, (unarch_cls, unarch_s, path));
-    if arr == nil {
-        // [深扫修 2026-09-11] #7 区分无档/坏档(坏档隔离或禁止覆盖)。
-        island_note_load_failure(env, path, ISLAND_FILE_SHIPS, "island_ships.dat");
-        return;
-    }
-    island_note_load_ok(ISLAND_FILE_SHIPS);
     let cnt = island_sel(env, "count");
     let oai = island_sel(env, "objectAtIndex:");
     let ofk = island_sel(env, "objectForKey:");
     let iv = island_sel(env, "intValue");
     let oid_s = island_sel(env, "objectId");
     let objs = island_all_objects(env);
-    let n: crate::mem::GuestUSize = msg_send(env, (arr, cnt));
     let mut restored = 0;
-    for i in 0..n {
-        let entry: id = msg_send(env, (arr, oai, i));
-        if entry == nil {
-            continue;
-        }
+    for entry in entries {
         // [扫描修 2026-09-15] F10-7 键名固定 → get_static_str(以前每次进岛每船 3-4 个 +1 串从不释放)。
         let get = |env: &mut Environment, key: &'static str| -> Option<i32> {
             let k = crate::frameworks::foundation::ns_string::get_static_str(env, key);
@@ -4303,7 +4471,7 @@ fn load_island_ships(env: &mut Environment) {
 /// [审计修 2026-09-11] 兜底唯一会永久卡死的船状态组合:isSailing=1 且 beginDiscoverTime≤0 且
 /// (searchMapId<1 或 onBoardMoleNum≤0)。此时 checkIsDiscoverFinished 恒 NO、也没有 innerUpdate 去清 isSailing,
 /// processTouched 在 isSailing≠0 时直接返回 → 每次读档船都点不动(取证 0x361f6a-0x361f96 / 0x361620)。
-fn fix_stuck_ships(env: &mut Environment) {
+fn fix_stuck_ships(env: &mut Environment, nsd: id) {
     for (obj, cname) in island_all_objects(env) {
         if cname != "TMMapDataShip" {
             continue;
@@ -4326,8 +4494,7 @@ fn fix_stuck_ships(env: &mut Environment) {
         //   getSailGifts@0x361ad0 之后,它入口就要求 onBoardMoleNum≥1(0x361b04)且 searchMapId∈801..=804(0x361b18 subw #0x321/
         //   cmp #3),并把 isSailing/beginDiscoverTime 清 0(0x361d4e/0x361d58);两字段一直保留到礼物领完才由
         //   minusGiftOfShowGiftsList:(0x36357c/0x363592)清 0。所以「礼物非空 + 航线/人数非法」原版不可达,只来自档不一致。
-        //   上界取 804 与 onButtonDiscoverSelected 0x36231e `cmp #3` 一致(收得比原版严会误伤)。只做范围校验,
-        //   不发 getDiscoveryRewardsListWithMapId: 逐项比对(多一次 guest 消息换一点精度不值,范围已挡住已知触发路径)。
+        //   上界取 804 与 onButtonDiscoverSelected 0x36231e `cmp #3` 一致(收得比原版严会误伤)。范围内仍需核对是否有可领取的奖品。
         //   复位 = 礼物领完后的原版终态:showGiftsList 给空 NSMutableArray(不传 nil,免得 initWithMapData:type: 0x360b84
         //   「二次读为 nil」的异常分支可达;setShowGiftsList: 走 _objc_setProperty 自带 retain,新建的 +1 用后 release)、
         //   searchMapId/onBoardMoleNum 置 0、isSailing 置 NO,beginDiscoverTime 也置 0(getSailGifts 本就清它;若残留 >0,
@@ -4343,7 +4510,32 @@ fn fix_stuck_ships(env: &mut Environment) {
             } else {
                 0
             };
-            if gn > 0 && (!(801..=804).contains(&smid) || !(1..=4).contains(&onb)) {
+            let invalid_route = !(801..=804).contains(&smid) || !(1..=4).contains(&onb);
+            // 航线和人数正常也可能只有失效的奖品编号。复用原版 0x3618f2 查的奖励表，
+            // 仅在读档时检查。表尚不可用时保留进度，有任一匹配也交给游戏照常领取。
+            let unmatched = if gn > 0 && !invalid_route && sailing == 0 && begin == 0.0 {
+                let lookup = island_sel(env, "getDiscoveryRewardsListWithMapId:sailMoleNum:");
+                let row: id = msg_send(env, (nsd, lookup, smid, onb));
+                let rid = island_sel(env, "rewardObjId");
+                let allowed: std::collections::HashSet<i32> = island_array_items(env, row)
+                    .into_iter()
+                    .map(|reward| -> i32 { msg_send(env, (reward, rid)) })
+                    .collect();
+                !allowed.is_empty() && !island_array_items(env, gifts).into_iter().any(|gift| {
+                    let value: i32 = msg_send(env, (gift, rid));
+                    allowed.contains(&value)
+                })
+            } else {
+                false
+            };
+            if gn > 0 && (invalid_route || unmatched) {
+                if unmatched {
+                    // 原件含有不可用编号，保留船和咖啡馆的完整旧档。隔离失败时沿用禁止覆盖保护。
+                    let path = island_data_path(env, "island_ships.dat");
+                    if path != nil {
+                        island_note_load_failure(env, path, ISLAND_FILE_SHIPS, "island_ships.dat");
+                    }
+                }
                 let empty = island_alloc_init(env, "NSMutableArray");
                 if empty != nil {
                     let ssg = island_sel(env, "setShowGiftsList:");
@@ -4831,13 +5023,27 @@ fn island_resend_quest4_action(env: &mut Environment) {
 /// [扫描修 2026-09-15] F10-6 以前每次落盘打 5 行(节拍 1 行 + 四个 save_* 各 1 行),建岛期间 1.5s 一组持续刷屏。
 ///   现在四个 save_* 只返回摘要,这里汇总成【一行】log!:`island: <reason> → 存盘 island_userinfo.dat(..) / 存盘 island_map.dat(..) / …`。
 ///   每个实际写入的文件名仍以「存盘 island_xxx.dat」原样出现(无头测试依赖该关键字);没写的文件不出现(与以前一致)。
-/// [2026-09-24 第四轮骨架] 通用岛侧档读档:Documents/<fname> 走 NSKeyedUnarchiver unarchiveObjectWithFile:。
-///   · 文件不存在 → 清保护位,返回 nil(正常无档,调用方按默认值处理);
-///   · 文件存在但解档为 nil → island_note_load_failure(改名隔离成 .corrupt;隔离失败则保持保护位、本会话不覆盖);
-///   · 成功 → 清保护位,返回根对象(解档器返回的是自动释放对象,调用方要长期持有就自己 retain 或拷贝)。
-///   与 island_map/userinfo/ships/fragments 四份老档同一口径。
-#[allow(dead_code)]
+/// 岛上的仓库、咖啡馆、贝壳树和杂项都是字典。兼容层能对错误容器返回空结果，
+/// 不能据此认定读档成功，否则下一次自动保存会覆盖原件。
 fn island_sidecar_load(env: &mut Environment, fname: &str, bit: u32) -> id {
+    island_read_root(env, fname, bit, "NSDictionary")
+}
+
+/// 船档和碎片档的外层都是数组，元素类型不同。混入异类时先保留原件，
+/// 再恢复可用记录。隔离失败时沿用原有的禁止覆盖流程。
+fn island_read_list(env: &mut Environment, fname: &str, bit: u32, item_class: &str) -> Vec<id> {
+    let root = island_read_root(env, fname, bit, "NSArray");
+    let mut entries = island_array_items(env, root);
+    let original = entries.len();
+    entries.retain(|&obj| crate::mole_items::is_kind_of(env, obj, item_class));
+    if entries.len() != original {
+        let path = island_data_path(env, fname);
+        island_note_load_failure(env, path, bit, fname);
+    }
+    entries
+}
+
+fn island_read_root(env: &mut Environment, fname: &str, bit: u32, class: &str) -> id {
     let path = island_data_path(env, fname);
     if path == nil {
         return nil;
@@ -4848,7 +5054,7 @@ fn island_sidecar_load(env: &mut Environment, fname: &str, bit: u32) -> id {
     }
     let s = island_sel(env, "unarchiveObjectWithFile:");
     let loaded: id = msg_send(env, (unarch_cls, s, path));
-    if loaded == nil {
+    if !crate::mole_items::is_kind_of(env, loaded, class) {
         island_note_load_failure(env, path, bit, fname);
         return nil;
     }
@@ -5256,6 +5462,9 @@ static ISLAND_FLUSH_NOW_PENDING: AtomicBool = AtomicBool::new(false);
 ///   (整份 UserInfoData 归档 + AES 加密写盘)纯属重复。由置脏臂维护:排队时清零,之后见到 NewSceneData saveUserinfoToLocal
 ///   置 1,再见到主村 UserInfoData 的 add*/set* 清零(改了还没存)。
 static ISLAND_BATCH_MAIN_SAVED: AtomicBool = AtomicBool::new(false);
+/// 收款时原版已经把收入写进人物档，订单清空不能再等下一次合并。
+#[cfg(any(target_os = "ios", feature = "cpu_interpreter"))]
+static ISLAND_SHOP_COLLECTED: AtomicBool = AtomicBool::new(false);
 /// [2026-09-24 第五轮补挖 M-M6-1] 下一次 island_flush 跳过开头那次主档写(只由 island_flush_now_poll 在确认本批已存过主档时置位,
 ///   island_flush 一进门就取走并清零,早退路径也不会留给后面的节拍/离岛落盘)。
 static ISLAND_SKIP_MAIN_SAVE_ONCE: AtomicBool = AtomicBool::new(false);
@@ -5331,6 +5540,8 @@ fn island_request_flush_now() {
     if ISLAND_FLUSH_NOW_PENDING.swap(true, O) {
         return; // 已经排过一次,本轮受理时会把本次变化一起写掉
     }
+    #[cfg(any(target_os = "ios", feature = "cpu_interpreter"))]
+    ISLAND_SHOP_COLLECTED.store(false, O);
     ISLAND_BATCH_MAIN_SAVED.store(false, O); // [第五轮补挖 M-M6-1] 新批次:还没看到原版存主档
 }
 
@@ -5396,7 +5607,7 @@ pub fn island_flush_now_poll(env: &mut Environment) {
         return;
     }
     // [2026-09-24 第五轮补挖 M-M6-1] 只在解释器构建(iOS / cpu_interpreter)上:距上次落盘不到 1 秒就先不落,
-    //   PENDING 与 BATCH_MAIN_SAVED 保持不动(期间的关键操作不重复排队),下一轮(≤16ms)再看;连点收店/进货时
+    //   PENDING 与 BATCH_MAIN_SAVED 保持不动(期间的关键操作不重复排队),下一轮(≤16ms)再看;连续进货等操作时
     //   第一次立即落盘、之后最迟约 1 秒合并成一次:解释器下一整轮归档(每个 TMMapData 的 encodeWithCoder: 都在 guest 里跑)
     //   加主档加密写盘会明显掉帧。桌面 JIT 构建保持立即落盘。节拍先落了盘也无妨:到时 DIRTY 已清,下面直接空转。
     //   [第五轮遗留 FLUSH] 以前是按剩余时间 (1-el).max(0.05) 再 afterDelay 排一次,现在改为逐轮轮询,语义相同、零消息。
@@ -5405,7 +5616,12 @@ pub fn island_flush_now_poll(env: &mut Environment) {
         let recent = ISLAND_LAST_FLUSH
             .with(|c| c.get())
             .is_some_and(|t| t.elapsed().as_secs_f64() < 1.0);
-        if recent && ON_ISLAND.load(O) && ISLAND_DIRTY.load(O) && !ISLAND_FLUSHING.load(O) {
+        if recent
+            && !ISLAND_SHOP_COLLECTED.load(O)
+            && ON_ISLAND.load(O)
+            && ISLAND_DIRTY.load(O)
+            && !ISLAND_FLUSHING.load(O)
+        {
             return;
         }
     }
@@ -5704,11 +5920,6 @@ fn island_storage_inject(env: &mut Environment) {
     let root = island_sidecar_load(env, ISLAND_STORAGE_FILE, ISLAND_FILE_STORAGE);
     if root == nil {
         // 无档 = 从没存过;坏档 = island_sidecar_load 已改名隔离(隔离失败则保护位保持置位,落盘会被拦下)。
-        ISLAND_STORAGE_ARMED.store(true, O);
-        return;
-    }
-    if !island_storage_is_kind(env, root, "NSDictionary") {
-        log!("[MOLECHEAT] island: ⚠️ island_storage.dat 根对象不是字典 → 按无档处理(下次落盘会用当前内容覆盖)");
         ISLAND_STORAGE_ARMED.store(true, O);
         return;
     }
@@ -6599,7 +6810,7 @@ fn build_default_island_mapdata(env: &mut Environment) -> bool {
         inject_sandgarden_fragments(env, nsd); // [2026-09-16] 再兜底沙原碎片:老档补齐 4 块,其余只补任务 81/83 已完成却缺的 31005/31007(去重)
         migrate_island_timestamps(env); // [审计修] unix 纪元残留 → CFAbsoluteTime
         load_island_ships(env); // [审计修] 船 shipState/待领奖品、咖啡馆 isNew(不在 NSCoding 里)
-        fix_stuck_ships(env); // [审计修] 唯一会永久卡死的船状态组合兜底
+        fix_stuck_ships(env, nsd);
         restore_seqid_cursor(env); // [P3-a] 抬 seqId 游标到已存最大,防新放置撞号
         island_after_layout_ready(env); // [2026-09-24 第四轮骨架] 布局就绪挂钩(读档岛)
         return true;
@@ -7268,6 +7479,39 @@ pub fn restore_cracked_vipgold(env: &mut Environment) {
     );
 }
 
+/// [2026-12-24] 桥和台阶离线建好后,贴图还停在断桥(群反馈,退出重进一次才好)。
+/// 根因是原版漏写:读档 1 秒后重建状态的 -[Bridge createBridgeForMapData:]@0xd8e60 与
+/// -[Ladder createLadderForMapData:]@0xdf6e8 先算 n = 取整(已过时间 / 每阶段时间 + 2),封顶 4;n==4(离开满 2 倍建造时间,
+/// 小木桥 1 小时)这一支只写「状态 4」并 onFinishHandler,没有 setTexture:phase:。
+/// 普通建筑的同一支 -[Building createBuildingForMapData:]@0xafd64 是先换贴图再完工的。
+/// 做法:把封顶从 4 改成 3,并进原版「1~2 倍」那条本来就对的路——先换完整贴图,1 秒后由 innerupdate: 正常完工。
+/// 只改 4 条 Thumb 指令的立即数(原版包与旧破解包这几处字节相同);有一处原字节对不上就整组跳过,绝不盲写。
+pub fn patch_bridge_finish_texture(env: &mut Environment) {
+    const PATCHES: [(u32, [u8; 2], [u8; 2]); 4] = [
+        (0xd8f36, [0x04, 0x28], [0x03, 0x28]), // 桥:cmp r0,#4 → #3
+        (0xd8f44, [0x04, 0x20], [0x03, 0x20]), // 桥:movgt r0,#4 → #3
+        (0xdf7be, [0x04, 0x28], [0x03, 0x28]), // 台阶:cmp r0,#4 → #3
+        (0xdf7cc, [0x04, 0x20], [0x03, 0x20]), // 台阶:movgt r0,#4 → #3
+    ];
+    // 别的 app 的空页段如果盖住这些地址,bytes_at 会 panic;盖住就不可能是本游戏(同 restore_cracked_vipgold)。
+    if PATCHES[0].0 < env.mem.null_segment_size() {
+        return;
+    }
+    let intact = PATCHES.iter().all(|(va, old, _)| {
+        let ptr: MutPtr<u8> = Ptr::from_bits(*va);
+        env.mem.bytes_at(ptr, 2) == &old[..]
+    });
+    if !intact {
+        log!("[桥梁] 桥/台阶完工贴图修正:原字节不符,跳过");
+        return;
+    }
+    for (va, _, new) in PATCHES {
+        let ptr: MutPtr<u8> = Ptr::from_bits(va);
+        env.mem.bytes_at_mut(ptr, 2).copy_from_slice(&new);
+        env.cpu.invalidate_cache_range(va, 2);
+    }
+}
+
 /// [MoleWorld] 在线进村存档 mapExtend 写错的修复开关。mapExtend 低5位=已扩展地图区域位掩码;
 /// -[VillageLayer curVisibleArea] 取 `(unsigned __int8)mapExtend & 0x1F` 查可视区矩形。在线下发
 /// 的 userinfo.mapExtend=6(只2区)却配满图内容(到 y148)→ 查到小/空可视区 → 拖动摄像机夹值
@@ -7347,13 +7591,10 @@ fn mapextend_in_bottom_band(line: i32, col: i32) -> bool {
         && line >= if col & 1 == 0 { 26 } else { 27 }
 }
 
-/// 本移植的存档沙盒宿主目录:与 `Fs::new`(fs.rs 556~559)同构,
-/// `user_data_base_path()/touchHLE_sandbox/<bundle id>/Documents`。
+/// 本移植的存档沙盒宿主目录:与 `Fs::new` 同源(paths::sandbox_dir),单机 `<沙盒>/com.taomee.MoleWorld/Documents`,
+/// 联机 `<沙盒>/com.taomee.MoleWorld-online/Documents`——两边的存档修改时间与一次性对账标记各管各的。
 fn mapextend_save_dir() -> std::path::PathBuf {
-    crate::paths::user_data_base_path()
-        .join(crate::paths::SANDBOX_DIR)
-        .join("com.taomee.MoleWorld")
-        .join("Documents")
+    crate::paths::sandbox_dir("com.taomee.MoleWorld").join("Documents")
 }
 
 /// 带病 getter(对所有调用者强返 0x1F)的生效起点:启动时存档修改时间不早于此刻的存档才可能被污染。按平台分开:
@@ -8004,124 +8245,6 @@ fn update_debug_hud(env: &mut Environment, mimi: u32) {
     log!("[MOLECHEAT] 调试悬浮窗已创建(默认关,MOLE_HUD=1 开启)");
 }
 
-/// [MoleWorld iOS perf · 点好友卡死根治] 单个 AnimPlayer 两次"真重建"之间的最小 host 墙钟间隔
-/// (≈15fps/头像)。用【host 时间】而非 curFrame 判据 → 对解释器单帧耗时免疫(dt 死亡螺旋里
-/// curFrame 每帧都变也不会让它疯狂重建)。
-#[cfg_attr(
-    not(any(target_os = "ios", feature = "cpu_interpreter")),
-    allow(dead_code)
-)]
-const ANIM_REBUILD_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(66);
-/// [MoleWorld iOS perf] 单个 drawScene 帧内允许的头像"真重建"数量【硬上限】。这是防冻结的关键:
-/// 无论好友村有多少头像、dt 多大,一帧最多重建这么多个,其余的沿用上一帧已建好的 sprite、留到后续
-/// 帧摊销 → 保证 drawScene 必然快速返回、必然出帧,不再"永不返回=冻死"。每帧在 drawScene 入口复位。
-#[cfg_attr(
-    not(any(target_os = "ios", feature = "cpu_interpreter")),
-    allow(dead_code)
-)]
-const ANIM_REBUILD_BUDGET_PER_FRAME: u32 = 16;
-
-thread_local! {
-    /// [MoleWorld iOS perf · 点好友卡死根治] 每个 AnimPlayer 的:上次"真重建"时的动画状态快照
-    /// (m_parent, curAnim, curFrame, curFlags) + 上次真重建的 host 时刻。按 AnimPlayer 指针索引。
-    /// 见 [anim_render_should_skip]。
-    static ANIM_RENDER_SNAP: RefCell<HashMap<u32, ((u32, u32, u32, u32), Instant)>> =
-        RefCell::new(HashMap::new());
-    /// 本 drawScene 帧剩余的头像重建预算(在 drawScene 入口由 [anim_render_reset_frame_budget] 复位)。
-    static ANIM_REBUILD_BUDGET: Cell<u32> = const { Cell::new(ANIM_REBUILD_BUDGET_PER_FRAME) };
-}
-
-/// [MoleWorld iOS perf] 每帧(drawScene 入口)复位头像重建预算。由 objc/messages.rs 在派发
-/// `-[CCDirector drawScene]` 时调用,早于本帧的 updateTick→render 遍历。
-#[cfg_attr(
-    not(any(target_os = "ios", feature = "cpu_interpreter")),
-    allow(dead_code)
-)]
-pub fn anim_render_reset_frame_budget() {
-    ANIM_REBUILD_BUDGET.with(|b| b.set(ANIM_REBUILD_BUDGET_PER_FRAME));
-}
-
-/// [MoleWorld iOS perf] 跳过冗余的每帧头像 ASprite 重建(★"点好友卡死"根治)。
-///
-/// 真因(IDA RE 5.5.0 armv7 + 影子调用栈交叉印证):每帧 `-[AnimManager updateTick:]`(0x20f9b0)
-/// 对 m_AnimInstList 里**每个** AnimInstance 无条件发 `render` → `-[AnimPlayer render]`(0x20f2f4)
-/// → `-[ASprite PaintAFrame…]`(0x20c894):先 `removeAllChildrenWithCleanup:` 清空 batchNode,
-/// 再 `PaintFrame` 循环为该帧每个 module 走 `PaintModule`(0x20cbf4)—— 每个 module **新建一个
-/// CCSprite**(`spriteWithBatchNode:rect:isStrech:` / `spriteWithFile:…` + setContentSize/Color/
-/// Opacity/Scale/Position/Flip)再 `addChild:`。好友村里几十个好友头像、每个 ASprite 十几~几十个
-/// module → 每帧 alloc/init/dealloc 数百个 CCSprite + 数千次 objc_msgSend。JIT 桌面无感;**无 JIT 的
-/// iOS 解释器上单帧 drawScene 永远跑不完 = 从不出帧 = present 冻结 = 点好友卡死**(桌面 on_gl2 同图
-/// 正常 → 长期被误判为"原生 GLES1 渲染特有",实为解释器算力差异)。
-///
-/// 而绝大多数重建是**冗余**的:动画帧(curFrame)每秒才推进几次,render 却每显示帧都重建一份一模
-/// 一样的 sprite。本函数返回 `true` 让 messages.rs 直接 `return` 不派发真 IMP(=跳过整次重建),`false`
-/// 则放行真重建。三层判据(任一命中即跳过):
-///   1. **同状态**:(m_parent,curAnim,curFrame,curFlags) 与上次真重建完全一致 → 内容不变,跳过。
-///   2. **host 时间节流**:距该头像上次真重建 < [ANIM_REBUILD_MIN_INTERVAL](≈66ms/≈15fps)→ 跳过。
-///      判据用【host 墙钟】而非 curFrame,故【对解释器算力免疫】:掉帧导致 dt 暴涨、curFrame 每帧都跳,
-///      也不会让它每帧重建(原快照版死穴)。
-///   3. **每帧硬预算**:本 drawScene 帧已重建满 [ANIM_REBUILD_BUDGET_PER_FRAME] 个 → 跳过(留到后续帧
-///      摊销)。这是【防冻结的硬保证】:无论多少头像、dt 多大,单帧重建量有上限 → drawScene 必然快速返回、
-///      必然出帧。首帧进好友村几十头像也不会一次性全建卡死。
-/// 只有"状态变了 且 距上次重建够久 且 本帧预算未满"才真重建。跳过时沿用 batchNode 里上一次建好的
-/// sprite(位移/父节点变换由 CCNode visit 处理,与子 sprite 是否重建无关)。视觉代价:真卡时头像动画
-/// 降到 ≤15fps 或延后一两帧刷新(有界、自愈),换来不冻结。在线/离线皆正确,不按 network_access 门控。
-///
-/// AnimPlayer ivar 偏移(IDA `_OBJC_IVAR_$_AnimPlayer.*`,5.5.0):m_pause@4 curFlags@16 curAnim@24
-/// curFrame@28 m_parent@64。
-///
-/// [同步 iOS 2026-09-24] 只在无 JIT 构建(iOS / cpu_interpreter 解释器后端)生效,与 messages.rs 调用点的
-/// `#[cfg(any(target_os = "ios", feature = "cpu_interpreter"))]` 同一口径;默认桌面(JIT)构建恒返回 false(一律放行
-/// 真 render),头像动画与 main 完全一致。函数本身各平台都在,调用点门不门控都能编译。
-#[cfg_attr(
-    not(any(target_os = "ios", feature = "cpu_interpreter")),
-    allow(dead_code)
-)]
-pub fn anim_render_should_skip(env: &mut Environment, receiver: id) -> bool {
-    if !cfg!(any(target_os = "ios", feature = "cpu_interpreter")) {
-        return false;
-    }
-    let base = receiver.to_bits();
-    if base == 0 {
-        return false;
-    }
-    let m_pause: u8 = env.mem.read(ConstPtr::<u8>::from_bits(base + 4));
-    let cur_anim: u32 = env.mem.read(ConstPtr::<u32>::from_bits(base + 24));
-    let m_parent: u32 = env.mem.read(ConstPtr::<u32>::from_bits(base + 64));
-    let cur_frame: u32 = env.mem.read(ConstPtr::<u32>::from_bits(base + 28));
-    let cur_flags: u32 = env.mem.read(ConstPtr::<u32>::from_bits(base + 16));
-    // 镜像 -[AnimPlayer render] 自身的前置守卫:暂停 / 无动画(curAnim<0)/ 无父节点时,真 render
-    // 本就只做廉价 early-return、不建任何 sprite —— 放行让它自己跑(不跳、不缓存)。
-    if m_pause != 0 || (cur_anim as i32) < 0 || m_parent == 0 {
-        return false;
-    }
-    let snap = (m_parent, cur_anim, cur_frame, cur_flags);
-    let now = Instant::now();
-    ANIM_RENDER_SNAP.with(|m| {
-        let mut map = m.borrow_mut();
-        // 跨场景累积的死指针上限保护:超阈值清空 → 后续帧各头像重建一次(无害,自愈)。
-        if map.len() >= 8192 {
-            map.clear();
-        }
-        if let Some(&(prev_snap, last_render)) = map.get(&base) {
-            if prev_snap == snap {
-                return true; // ① 同状态 → 跳过
-            }
-            if now.duration_since(last_render) < ANIM_REBUILD_MIN_INTERVAL {
-                return true; // ② host 时间节流 → 跳过(不更新快照,状态仍"待重建")
-            }
-        }
-        // 想真重建:③ 受本帧硬预算约束。
-        let budget = ANIM_REBUILD_BUDGET.with(|b| b.get());
-        if budget == 0 {
-            return true; // 本帧预算耗尽 → 跳过,留到下一帧(不更新快照)
-        }
-        ANIM_REBUILD_BUDGET.with(|b| b.set(budget - 1));
-        map.insert(base, (snap, now));
-        false // 真重建
-    })
-}
-
 // [同步 iOS 2026-09-24] iOS 分支 91eb00f 在这里有 is_intercept_sel(把 intercept 里出现的选择子预注册成 SEL 指针集合,
 //   每条消息做整数二分,不在集合里就跳过字符串化)。它和下面 main 的 intercept_wants 是同一件事的两版实现(都为「每条消息
 //   不再堆分配两个 String、99% 的消息不进 intercept」),合并取 main 这版、不再保留 is_intercept_sel,原因:
@@ -8143,10 +8266,25 @@ pub fn anim_render_should_skip(env: &mut Environment, receiver: id) -> bool {
 ///     "某模式开才生效"的裸 sel 钩子,也要照此同步门控,别漏进无条件 SELS(白付两次堆分配 + 长比较链);
 ///   · 集成的 mole_dev / mole_items / mole_activity 各自的 wants 在末尾 OR 进来,由各模块自己维护。
 ///   class-pinned 的 sel 不必进 SELS——它的 class 已在 CLASSES 里兜住。
+///   · [2026-12-24 第二十轮] 看开关、看状态的条件一律写成 `gate(|| …)`(见 wants_impl),派发缓存靠它判断「永远不会拦」。
 /// 当前列表 = 对 intercept 全函数体(1614+)穷举 grep `class ==` / `("X",` / 裸 `sel ==` / `(_,`
 /// + 对抗式复查(missed_classes=[])得出(2026-06 性能优化)。
 #[inline]
 pub fn intercept_wants(class: &str, sel: &str) -> bool {
+    wants_impl::<false>(class, sel)
+}
+
+/// [2026-12-24 第二十轮] 粗筛的上界:把所有开关都当成开着,问这条消息【有没有可能】进 [intercept]。为假 = 不管开关怎么变
+/// 都不会被拦,消息派发缓存(objc::messages 的 MessageCache)据此让它整段跳过钩子。结果只由类名和选择子决定。
+pub fn intercept_ever_wants(class: &str, sel: &str) -> bool {
+    wants_impl::<true>(class, sel)
+}
+
+/// ⚠️ 凡是看开关、看状态的条件都必须写成 `gate(|| 开关)`:EVER 为真时恒真。漏写的话,消息第一次派发时开关关着,
+/// 缓存就会认定它永远不用拦,之后再打开开关也不生效(MOLE_MSGCACHE_CHECK=1 会在日志里报出来)。
+#[inline]
+fn wants_impl<const EVER: bool>(class: &str, sel: &str) -> bool {
+    let gate = |on: fn() -> bool| EVER || on();
     matches!(
         class,
         "AsyncSocket"
@@ -8209,6 +8347,8 @@ pub fn intercept_wants(class: &str, sel: &str) -> bool {
             | "SharedInterfaceLayer"
             // [扫描修 2026-09-15] F12-10 左左右右(沙滩WC)开始前一次性操作提示
             | "WashRoomLevelChoose"
+            // [2026-10-05] 账号菜单模式:菜单没打开时不显示后台自动登录的通行证超时框(show 时按正文判断)
+            | "UIAlertView"
     ) || matches!(
         sel,
         "drawScene"
@@ -8238,6 +8378,10 @@ pub fn intercept_wants(class: &str, sel: &str) -> bool {
             | "getMatureTime"
             | "isReachable"
             | "sendPacket:commandId:"
+            // [2026-10-07 第十一轮 R11-P1-1] 摆放中又来一次放置(孤儿精灵)只读诊断,见 porter_reattach_diag
+            | "attachObjectWithHouseLevel:data:"
+            // [2026-12-24 第二十轮] 旧档里多出来的矿洞、占卜屋可以拆(见 intercept 同名臂)
+            | "destroyable"
             // [2026-09-16 黄金岛审查修 I9-01] 岛上吞掉原版重发队列的入队(接收者 NewSceneNetworkBuffer 不在 CLASSES,
             //   不加进 SELS 这条臂就是死代码)
             | "pushOneObjectIn:withCommandId:andSendFlag:"
@@ -8245,11 +8389,16 @@ pub fn intercept_wants(class: &str, sel: &str) -> bool {
             | "sendAllBuffDataInNewSceneLoading"
             | "generateRandomRewardId"
             | "onTaomeeLoginViewDidUnloadWithUserID:password:returnCode:"
+            // [2026-10-05 官网账号中心] 原版账号菜单的改密 / 找回 / 申请米米号按钮(接收者是 TMA 系视图类,不在 CLASSES)
+            | "passwordModButtonSelected"
+            | "passwordForgotButtonSelected"
+            | "passwordRetrieveButtonSelected"
+            | "applyIDButtonSelected"
             // [P3 商店空白真因] -[SceneMannager curSceneId]:离线进岛后常卡在过场态 2(非10),
             //   loadObjectsDataByType: 据它选数据源→返回空→建设庄园/食材店空格。在岛上强制 10。
             | "curSceneId"
             // [扫描修 2026-09-15] F9-4/F9-8/F11-3/F12-10 新增钩子都绑定具体类,已由上面 CLASSES 兜住,SELS 无需新增
-    ) || (ui43_mode()
+    ) || (gate(ui43_mode)
         // [扫描修 2026-09-15] F10-2 受模式门控的 sel:intercept 里这几个臂本来就要求 ui43_mode()。以前无条件放行,
         //   默认启动器(未设 MOLE_UI43)下每帧几十次 winSize/addChild/onEnter 白白 to_string ×2 + 走完整条比较链。
         //   ui43_mode() 是 OnceLock,初始化后只是一次原子读,几乎零成本。
@@ -8262,20 +8411,29 @@ pub fn intercept_wants(class: &str, sel: &str) -> bool {
                 | "addChild:z:tag:"
                 | "addSubview:" // [宽屏适配·居中偏移 v2] 挂到 EAGLView 上的 UIKit 子视图随根层右移
         ))
+        // [2026-12-24 第二十轮] 宽屏:进村、进岛时把镜头夹进可活动范围(见 village_view_clamp)。
+        || (sel == "initIconParent" && matches!(class, "VillageLayer" | "HolidayVillageLayer"))
+        // [2026-12-24 第二十轮] 客服页四个按钮弹完「网络错误」照样停画面,整局定住(见 intercept 同名臂)。
+        || (class == "CustomerServiceLayer" && sel == "pauseGame")
+        // [2026-12-24 第二十轮] 宽屏:拍照相框列表的可见宽(见 photo_list_fit)。
+        || (class == "CCTableView"
+            && matches!(sel, "tableViewWithDataSource:size:" | "reloadData" | "setTouchRect:")
+            && gate(ui43_mode))
         // [同步 iOS 2026-09-16] 启动第一屏竖屏 winSize 修正:不论是否开 UI43,只在缓存可能还是竖屏时放行(闩住后一次原子读)。
-        || (sel == "winSize" && WINSIZE_STALE.load(O))
-        // [2026-09-16] 宽屏宽版底图锚点对齐(不依赖 UI43;is_widescreen() 只读两个 OnceLock)。
-        || (sel == "addChild:z:tag:" && crate::window::is_widescreen())
+        || (sel == "winSize" && gate(|| WINSIZE_STALE.load(O)))
+        // [2026-09-16] 宽屏宽版底图锚点对齐(不依赖 UI43;is_widescreen() 只读两个 OnceLock)。“左左右右”的底图在图集里,4:3 也是宽版。
+        || (sel == "addChild:z:tag:" && (class == "WashRoomGame" || gate(crate::window::is_widescreen)))
         // [2026-09-16] G-07 / A2-03+G-04 作弊开关新增臂的粗筛,按 F10-2「受开关门控的 sel」写法:只在对应开关开着时放行这几个选择子。
         //   没把 NewSceneQuest/DailyQuest/VipQuest/NewSceneShop/Bridge/Ladder/SpacialObject/YellowDuck、CutFruit/BugGame/Plow/WashRoomGame
         //   加进上面的 CLASSES:那样开关关着时,这些类的每条消息(地图对象每帧的 innerupdate:/visit、小游戏每帧的更新)也要 to_string 两次、
         //   走完整条比较链,还会被 mole_dev/mole_items/mole_activity 的子拦截看到,改变现有路由。门控写法下关着时只多几次原子读。
         //   臂本身仍按类名精确匹配(小游戏按调用点 LR 匹配),别的类的同名方法进来只会被放行。
-        //   CLASSES 里的 FishingGame/MinerGame 原本只给已删掉的 getRewardCoin:/getRewardXp: 臂用,现在没有臂再用;保留是为了不改变消息路由。
-        || (FREE_QUEST.load(O) && sel == "shellsNeeded")
-        || (INSTANT_BUILD.load(O) && sel == "getBuildTime:")
-        || (NO_COOLDOWN.load(O) && sel == "getLastCooldownTime")
-        || (MINIGAME_REWARD.load(O) && matches!(sel, "gainCoin" | "gainXP"))
+        //   CLASSES 里的 FishingGame 原本只给已删掉的 getRewardCoin:/getRewardXp: 臂用,现在没有臂再用;保留是为了不改变消息路由。
+        //   MinerGame 现在给 makePoint:/canBuild:frontId: 用(见 intercept 开头),不能删。
+        || (gate(|| FREE_QUEST.load(O)) && sel == "shellsNeeded")
+        || (gate(|| INSTANT_BUILD.load(O)) && sel == "getBuildTime:")
+        || (gate(|| NO_COOLDOWN.load(O)) && sel == "getLastCooldownTime")
+        || (gate(|| MINIGAME_REWARD.load(O)) && matches!(sel, "gainCoin" | "gainXP"))
         // [同步 iOS 2026-09-24] iOS 专属臂(intercept 里 #[cfg(target_os = "ios")] 那一块)的粗筛,照上面「受门控的 sel」写法:
         //   (FriendsVillageLayer, getFriendsInfo) 离线吞好友请求、裸 sel loadMapFromData: 离线记地图字典指针。桌面恒为假,
         //   消息路由与 main 完全一致;没把 FriendsVillageLayer 加进 CLASSES,免得它的每条消息都进 intercept 和三个子模块。
@@ -8289,34 +8447,58 @@ pub fn intercept_wants(class: &str, sel: &str) -> bool {
         || sel == "moleIslandFlushNow"
         // ── [K7] ──
         // [2026-09-24 第四轮 K7 N-D5-2] SceneMannager 不在 CLASSES:离岛过渡中才放行 loadMainVillageScene(每次回村一次)。
-        || (ISLAND_EXITING.load(O) && sel == "loadMainVillageScene")
+        || (gate(|| ISLAND_EXITING.load(O)) && sel == "loadMainVillageScene")
         // [2026-09-24 第四轮 K7 I1-02] 进岛加载期才放行 setIsChangeSceneButtonSelected:(中止善后臂,SceneMannager 不在 CLASSES)。
-        || (ISLAND_LOADING.load(O) && sel == "setIsChangeSceneButtonSelected:")
+        || (gate(|| ISLAND_LOADING.load(O)) && sel == "setIsChangeSceneButtonSelected:")
         // ── [K8] ──
         // [2026-09-24 第四轮 K8 N-D2-1] 进岛加载窗口吞掉打工归还的臂(ActorManager changeAvailableMolerForTask:)。按「受门控的 sel」
         //   写法:没把 ActorManager 加进 CLASSES(那样它每帧的消息都要 to_string 两次、走完整条比较链);岛外只多一次原子读。
-        || (ON_ISLAND.load(O) && sel == "changeAvailableMolerForTask:")
+        || (gate(|| ON_ISLAND.load(O)) && sel == "changeAvailableMolerForTask:")
         // ── [K11] ──
         // [2026-09-24 第四轮 K11 I2-01] 贝壳树离线应答是不绑类的裸 sel(intercept 里无条件接住,NetworkManager 不实现),
         //   按不变量必须放进粗筛;另外三臂挂在 GameData/NetworkManager 上,两类已在 CLASSES。SuperShellTree 不加进 CLASSES。
         || sel == "moleIslandShellTreeInfo"
         // ── [K13] ──
         // [2026-09-24 第四轮 K13 N-D2-3] 冷却归零覆盖宠物:(Animal, callAnimalSchedule:) 前置清 lastCoolDownTime(Animal 不进 CLASSES)。
-        || (NO_COOLDOWN.load(O) && sel == "callAnimalSchedule:")
+        || (gate(|| NO_COOLDOWN.load(O)) && sel == "callAnimalSchedule:")
         // [2026-09-24 第五轮补挖 M-M3-2] 冷却归零的两条帧内前置臂(GameRoomState / OutputHanlder innerupdate:),开关关着时零成本。
-        || (NO_COOLDOWN.load(O) && sel == "innerupdate:")
+        || (gate(|| NO_COOLDOWN.load(O)) && sel == "innerupdate:")
+        || (sel == "checkIsSailingAlready"
+            && class == "DiscoveryShip"
+            && gate(|| ON_ISLAND.load(O)))
         // [2026-09-24 第四轮 K13 I4-04] 探险船三段时长:(DiscoveryShip, checkIsFixShipFinished/checkIsDiscoverFinished) 前置改 ivar
         //   (DiscoveryShip 不进 CLASSES;臂里还要求 ON_ISLAND)。
-        || ((NO_COOLDOWN.load(O) || INSTANT_BUILD.load(O))
+        || (gate(|| NO_COOLDOWN.load(O) || INSTANT_BUILD.load(O))
             && matches!(sel, "checkIsFixShipFinished" | "checkIsDiscoverFinished"))
         // [2026-09-24 第四轮 集成补漏] 岛上厕所小游戏前三名写入点置脏(WashRoomGame 不在 CLASSES,按门控 sel 写法)。
-        || (ON_ISLAND.load(O) && sel == "updateTop3Record")
+        || (gate(|| ON_ISLAND.load(O)) && sel == "updateTop3Record")
         // ── [第五轮 C] ──
         // [2026-09-25 第五轮遗留 C] 时间旅行拦岛的延迟提示:宿主自排的裸 sel(接收者 GameManager 已在 CLASSES,
         //   照 moleIslandFlushNow 再放一道,与 intercept 里不绑类的 `sel == "moleIslandTimeTravelNotice"` 臂对应)。
         || sel == "moleIslandTimeTravelNotice"
+        // [2026-10-08 第十二轮] 摆放时按住图身也能拖(见 porter_body_drag);Porter 不进 CLASSES,只放这两个选择子。
+        || (matches!(class, "Porter" | "NewScenePorter")
+            && matches!(sel, "touchBegan:" | "touchMove:" | "touchEnd:" | "beginToEdit:"))
+        // [2026-12-13] 宽屏:抽屉里的新手引导箭头跟着抽屉贴右(见 intercept 里的 ArrowSprite 臂)。
+        || (class == "ArrowSprite" && sel == "setArrowPos:direction:")
+        // [2026-12-24 第二十轮] 活动公告板关闭时先保住自己(见 intercept 里的 ActivityBulletinLayer 臂)。
+        || (class == "ActivityBulletinLayer" && sel == "closeActionCenter")
+        // [2026-12-24 第二十轮] 宽版整屏底图按全彩载入(见 wide_bg_full_color)。
+        || (class == "CCTexture2D"
+            && ((sel == "initWithImage:resolutionType:" && gate(crate::window::is_widescreen))
+                || (sel == "initWithData:pixelFormat:pixelsWide:pixelsHigh:contentSize:"
+                    && gate(|| WIDE_BG_OLD_FORMAT.load(O) != u32::MAX))))
+        // [2026-11-07 第十九轮 R19-E-3] 小游戏期间 iOS 边缘系统手势延迟(见 mini_game_edge_gestures)。
+        || (class == "MiniGameManager"
+            && matches!(
+                sel,
+                "startMiniGame:playType:callbackTarget:select:"
+                    | "endMiniGame"
+                    | "onGetDivineDataListFailed"
+                    | "onGetDivineDataListFinished"
+            ))
         // [扫描修 2026-09-15] 集成:新模块各自的粗筛(各模块保证只做字符串比较,足够廉价)。
-        || crate::mole_dev::wants(class, sel)
+        || (gate(crate::mole_dev::story_replay_on) && crate::mole_dev::wants(class, sel))
         || crate::mole_items::wants(class, sel)
         || crate::mole_activity::wants(class, sel)
 }
@@ -8324,8 +8506,9 @@ pub fn intercept_wants(class: &str, sel: &str) -> bool {
 /// [MoleWorld 宽屏适配·UI 4:3 虚拟化] 喂给白名单 UI 的原生设计尺寸(iPad landscape 4:3)。
 const UI43_W: f32 = 1024.0;
 const UI43_H: f32 = 768.0;
-/// [2026-09-16] 宽屏宽版整屏底图 X_wide.png 的宽度(fs.rs 重定向,20d64e9 生成:原画居中、左右各外扩 384)。
-const WIDE_BG_W: f32 = 1792.0;
+/// [2026-09-16] 宽屏宽版整屏底图 X_wide.png 的宽度(fs.rs 重定向;原画居中、左右各外扩 411)。
+/// 比最宽的逻辑屏(768×2.4=1843)还宽一点,任何屏幕都不露边;换底图时这里要和图宽一致。
+const WIDE_BG_W: f32 = 1846.0;
 /// [同步 iOS 2026-09-16] cocos2d 缓存的 winSize 是否可能仍是启动时的竖屏值(见 intercept 里「启动第一屏」臂)。
 /// 一旦读到横屏就置 false,之后 winSize 在默认模式下不再进 intercept。
 static WINSIZE_STALE: AtomicBool = AtomicBool::new(true);
@@ -8344,7 +8527,9 @@ static WINSIZE_STALE: AtomicBool = AtomicBool::new(true);
 ///   · 根层自身 position/setPosition:(任何 guest 调用者,含 CCMoveTo 等动作)getter −off / setter +off,
 ///     游戏侧永远看到虚拟坐标,cocos2d 内部变换直读 position_ ivar 拿真实值;
 ///   · 挂到 EAGLView 上的 UIKit 子视图(输入框/网页/好友表)见 [UI43_VIEWS]。
-/// cocos2d 自己的命中(CCMenu itemForTouch / convertTouchToNodeSpace / 表格)走真实坐标 + 真实变换,天然正确。
+/// cocos2d 自己的命中(CCMenu itemForTouch / convertTouchToNodeSpace)走真实坐标 + 真实变换,天然正确。
+/// ★例外是滚动表格 CCScrollView/CCTableView 的按下/移动判定:拿【父层坐标】的 {position, viewSize} 去比
+/// 【世界坐标】触点,原版根层在 (0,0) 两者重合,根层右移后差 off,见 [UI43_SCROLL_HIT_LRS]。
 ///
 /// ★宿主发起的消息一律不换算(`from_host`):touchHLE 的宿主 `msg_send` 走 CallFromHost,同样把参数写进
 /// r0–r3(所以读寄存器对两种来源都成立),但**不会更新 LR**——run loop 里 LR 是陈旧的 main 返回地址
@@ -8354,10 +8539,15 @@ static WINSIZE_STALE: AtomicBool = AtomicBool::new(true);
 /// (见 objc/messages.rs)。本模块所有"转发真方法"都是宿主 msg_send,因此天然不会自我递归。
 /// 登记表以对象指针为键,dealloc 时移除 → 地址复用不会误判;★锁绝不跨 msg_send 持有。
 static UI43_ROOTS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
-/// 登记表长度镜像(无锁快判定)。
-static UI43_ROOTS_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+// 宽屏时挂接精灵、检查触点和释放对象都要查这里。每个登记地址占一个位，
+// 没命中就不用锁表。地址可能落到同一位，命中仍逐项比较，移除时按剩余地址重算。
+// 只在持有 UI43_ROOTS 的锁时更新，零仍表示没有登记对象。
+static UI43_ROOT_BITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn ui43_root_bit(p: u32) -> usize {
+    1usize.rotate_left((p >> 4) ^ (p >> 10))
+}
 fn ui43_root_contains(p: u32) -> bool {
-    if UI43_ROOTS_LEN.load(O) == 0 {
+    if UI43_ROOT_BITS.load(O) & ui43_root_bit(p) == 0 {
         return false;
     }
     UI43_ROOTS.lock().unwrap().contains(&p)
@@ -8366,13 +8556,31 @@ fn ui43_root_add(p: u32) {
     let mut v = UI43_ROOTS.lock().unwrap();
     if !v.contains(&p) {
         v.push(p);
+        UI43_ROOT_BITS.store(UI43_ROOT_BITS.load(O) | ui43_root_bit(p), O);
     }
-    UI43_ROOTS_LEN.store(v.len(), O);
 }
 fn ui43_root_remove(p: u32) {
     let mut v = UI43_ROOTS.lock().unwrap();
     v.retain(|&x| x != p);
-    UI43_ROOTS_LEN.store(v.len(), O);
+    let bits = v.iter().fold(0, |bits, &x| bits | ui43_root_bit(x));
+    UI43_ROOT_BITS.store(bits, O);
+}
+
+#[test]
+fn ui43_root_same_bit() {
+    // 这两个地址共用一位，删掉其中之一不能让另一个从触摸判定中消失。
+    let a = 0x3010_0050;
+    let b = a + 0x1_0000;
+    assert_eq!(ui43_root_bit(a), ui43_root_bit(b));
+    ui43_root_add(a);
+    assert!(!ui43_root_contains(b));
+    ui43_root_add(b);
+    ui43_root_add(b);
+    ui43_root_remove(a);
+    assert!(!ui43_root_contains(a));
+    assert!(ui43_root_contains(b));
+    ui43_root_remove(b);
+    assert!(!ui43_root_contains(b));
 }
 
 /// [MoleWorld 宽屏适配·居中偏移 v2 · UIKit 子视图] 已右移的 UIKit 子视图(对象指针)登记表。
@@ -8466,36 +8674,34 @@ fn ui43_inner<R>(env: &mut Environment, f: impl FnOnce(&mut Environment) -> R) -
 /// WashRoomActor←WashRoomGame),主村不受影响。ActorManager GenarateScreenPos:(主村全局对象)和
 /// GoldSprite/XPSprite/MovableIcon(世界飘字)仍保持真实宽度。★插入时必须保持升序,否则 binary_search 静默失效。
 const UI43_CALLSITES: &[u32] = &[
-    0xb468, 0xa71fe, 0xc07fa, 0xc93d0, 0xde600, 0xf2386, 0xf29fc, 0xf2b14,
-    0xf2f46, 0xfbbe2, 0xfc76a, 0xfdb48, 0xfe6f4, 0xfe91c, 0x10fe60, 0x1102fc,
-    0x110754, 0x110c42, 0x111952, 0x123932, 0x129e0a, 0x12d7c2, 0x134144, 0x134a86,
-    0x13577e, 0x1358b6, 0x135bae, 0x136024, 0x137042, 0x1371d2, 0x1381d2, 0x13836e,
-    0x138e24, 0x139e34, 0x13aab2, 0x13c338, 0x13c6e0, 0x13e318, 0x13f52e, 0x13f82a,
-    0x140d86, 0x144532, 0x147280, 0x14cef4, 0x14e130, 0x14f94e, 0x150418, 0x152bd0, 0x156604,
+    0xb468, 0xa71fe, 0xc93d0, 0xde600, 0xf2386, 0xf29fc, 0xf2b14, 0xf2f46,
+    0xfbbe2, 0xfc76a, 0xfdb48, 0xfe6f4, 0xfe91c, 0x10fe60, 0x1102fc, 0x110754,
+    0x110c42, 0x111952, 0x123932, 0x129e0a, 0x12d7c2, 0x134144, 0x134a86, 0x13577e,
+    0x1358b6, 0x135bae, 0x136024, 0x137042, 0x1371d2, 0x1381d2, 0x13836e, 0x138e24,
+    0x139e34, 0x13aab2, 0x13c338, 0x13c6e0, 0x13e318, 0x13f52e, 0x13f82a, 0x140d86,
+    0x144532, 0x147280, 0x14cef4, 0x14e130, 0x14f94e, 0x150418, 0x152bd0, 0x156604,
     0x156916, 0x156ab2, 0x156da6, 0x158354, 0x159486, 0x159ac0, 0x164fa6, 0x165146,
     0x16641e, 0x1676d6, 0x168adc, 0x168fa0, 0x169eda, 0x16a06a, 0x16a3d2, 0x16ba8c,
     0x17176a, 0x174ade, 0x177ea2, 0x17b8ba, 0x17e12c, 0x17e51e, 0x17ea02, 0x17ec6c,
-    0x17ed3a, 0x17f1ea, 0x17f37a, 0x17f66c, 0x1806c8, 0x180d98, 0x18667c, 0x188bc2,
-    0x18a138, 0x18c2bc, 0x18c3e8, 0x18cc24, 0x18d1fa, 0x18e790, 0x190a2e, 0x192de0,
-    0x193704, 0x193b36, 0x19c3d0, 0x1a24ec, 0x1a3f84, 0x1a6754, 0x1ac820, 0x1ae7e4, 0x1af46e,
-    0x1af8c2, 0x1b11ec, 0x1b1c74, 0x1b2898, 0x1b40da, 0x1bb4a0, 0x1ccf1c, 0x1cf50a, 0x1d0a5c,
-    0x1d2274, 0x1d33b4, 0x1d40ee, 0x1e299e, 0x1e50aa, 0x1e6206, 0x1e73d4, 0x1eb2c8,
-    0x1f00a2, 0x1f21fc, 0x1f2c3c, 0x1fea1e, 0x1fffb6, 0x1fffd6, 0x1fffec, 0x200314,
-    0x210a9a, 0x2126f0, 0x213060, 0x217e7e, 0x233188, 0x235e68, 0x23687a, 0x23f17e,
-    0x246ce6, 0x24a802, 0x24d4b2, 0x2553ae, 0x27abfe, 0x2c0942, 0x2d9d7a, 0x2ec99a,
-    0x2f68d0, 0x2f8190, 0x301562, 0x30ba98, 0x30f5d2, 0x310186, 0x3107ec, 0x318ef2,
-    0x323c0c, 0x32d78e, 0x32ffea, 0x3319a2, 0x3335fe, 0x336bc4, 0x339d5a, 0x345a52,
-    0x352f00, 0x3565c6, 0x358390, 0x359bae, 0x35cbfc, 0x35e6ac, 0x36a260, 0x36e3c6, 0x370270,
-    0x370c80, 0x371140, 0x375fb6, 0x37794a, 0x3796b4, 0x37af1c, 0x37cb66, 0x37de44,
-    0x37fb0a, 0x381434, 0x392f4a, 0x396402, 0x3969a8, 0x397618, 0x39ac00, 0x39ca68,
-    0x3a035a, 0x3a3ef8, 0x3a8ddc, 0x3ae616, 0x3af228, 0x3afb16, 0x3b5230, 0x3b770c,
-    0x3b786c, 0x3b8864, 0x3bda94, 0x3c18ce, 0x3c3284, 0x3c359e, 0x3c3a0e, 0x3c63f4,
-    0x3c7d12, 0x3cae1c, 0x3cff0c, 0x3d8ffa, 0x3da4b0, 0x3dace4, 0x3dc2e0, 0x3df538,
-    0x3e12e8, 0x3e21a0, 0x3e3b10, 0x3eced0, 0x3ede0c, 0x3ef0a6, 0x3f032c, 0x3f22d4,
-    0x3f6f2e, 0x3f73f8, 0x3fa388, 0x3fa85c, 0x3fed4a, 0x40012a, 0x40088a, 0x401a52,
-    0x401b5a, 0x4021f6, 0x40566a, 0x406c8c, 0x40942c, 0x40e86a, 0x40f4a2, 0x410a44,
-    0x4147f0, 0x415254, 0x41664c, 0x41ddf4, 0x41ef5e, 0x41f566, 0x420112, 0x4212c4,
-    0x4291e4, 0x42a360, 0x42bd38, 0x4318f6, 0x4319aa, 0x434120, 0x43486c, 0x435a72,
+    0x17ed3a, 0x17f1ea, 0x17f37a, 0x17f66c, 0x1806c8, 0x180d98, 0x18cc24, 0x18d1fa,
+    0x190a2e, 0x192de0, 0x193704, 0x193b36, 0x1940d0, 0x194194, 0x19425c, 0x19432a,
+    0x19c3d0, 0x1a3f84, 0x1ac820, 0x1af8c2, 0x1b11ec, 0x1b1c74, 0x1b2898, 0x1bb4a0,
+    0x1ccf1c, 0x1d2274, 0x1d33b4, 0x1d40ee, 0x1e299e, 0x1e50aa, 0x1e6206, 0x1e73d4,
+    0x1eb2c8, 0x1f00a2, 0x1f21fc, 0x1f2c3c, 0x1fea1e, 0x1fffb6, 0x1fffd6, 0x1fffec,
+    0x200314, 0x213060, 0x217e7e, 0x233188, 0x235e68, 0x23687a, 0x23f17e, 0x2553ae,
+    0x27abfe, 0x2c0942, 0x2d9d7a, 0x2ec99a, 0x2f68d0, 0x2f8190, 0x301562, 0x30ba98,
+    0x30f5d2, 0x310186, 0x3107ec, 0x318ef2, 0x32d78e, 0x32ffea, 0x3319a2, 0x3335fe,
+    0x339d5a, 0x345a52, 0x352f00, 0x3565c6, 0x358390, 0x359bae, 0x35cbfc, 0x35e6ac,
+    0x36a260, 0x36e3c6, 0x370270, 0x370c80, 0x371140, 0x375fb6, 0x37794a, 0x3796b4,
+    0x37af1c, 0x37cb66, 0x37de44, 0x37fb0a, 0x381434, 0x392f4a, 0x396402, 0x3969a8,
+    0x397618, 0x39ac00, 0x39ca68, 0x3a035a, 0x3a3ef8, 0x3a8ddc, 0x3ae616, 0x3af228,
+    0x3afb16, 0x3b5230, 0x3b770c, 0x3b786c, 0x3b8864, 0x3bda94, 0x3c18ce, 0x3c3284,
+    0x3c359e, 0x3c3a0e, 0x3c63f4, 0x3c7d12, 0x3cae1c, 0x3cff0c, 0x3d8ffa, 0x3da4b0,
+    0x3dace4, 0x3dc2e0, 0x3df538, 0x3e12e8, 0x3e21a0, 0x3e3b10, 0x3eced0, 0x3ede0c,
+    0x3ef0a6, 0x3f032c, 0x3f22d4, 0x3f6f2e, 0x3f73f8, 0x3fa388, 0x3fa85c, 0x3fed4a,
+    0x401a52, 0x401b5a, 0x4021f6, 0x40566a, 0x406c8c, 0x40942c, 0x410a44, 0x4147f0,
+    0x415254, 0x41664c, 0x41ddf4, 0x41ef5e, 0x41f566, 0x420112, 0x4212c4, 0x4291e4,
+    0x42a360, 0x42bd38, 0x4318f6, 0x4319aa, 0x434120, 0x43486c, 0x435a72,
 ];
 
 /// [MoleWorld 宽屏适配·UI 4:3 虚拟化·居中偏移] 需要整体右移居中的 UI 根层(运行时类名,含父类链匹配)。
@@ -8514,7 +8720,7 @@ const UI43_CALLSITES: &[u32] = &[
 /// (前三个在 -[InGameScene init] 里 addChild,NewSceneStoryLayer 在 -[GameNewScene addMainVillageLayer:]
 /// 里和 NewSceneLevelUp/OscarDialogueLayer 挂到同一父节点)。四个类的 ccTouchesEnded:withEvent:
 /// (0x115584/0x1deac0/0x386bb0/0x32efd4)只调 nextStep、不读坐标,所以同样不需要补 UI43_CODE_RANGES。
-/// 整屏插图 story%d_wide(1792 宽)直接挂在层上,走 ui43_stretch_child 的 WIDE-KEEP 分支,不会被压扁。
+/// 整屏插图 story%d_wide(1846 宽)直接挂在层上,走 ui43_stretch_child 的 WIDE-KEEP 分支,不会被压扁。
 /// ★插入时按字节序(与 &str 的 Ord 一致),否则 binary_search 静默失效。
 const UI43_OFFSET_CLASSES: &[&str] = &[
     "AcceptFriendsLayer", "AccountBindingLayer", "AchieveSystemLayer", "AchivementLayer",
@@ -8522,42 +8728,39 @@ const UI43_OFFSET_CLASSES: &[&str] = &[
     "ActivityCaribbeanBasePopLayer", "ActivityFlameWarsSelectLayer", "ActivityForecastLayer", "ActivityForecastSecondLayer",
     "ActivityHalloweenBasePopLayer", "ActivityXmasBasePopLayer", "Activity_Alice_BasePopLayer", "Activity_FlameWars_BasePopLayer",
     "Activity_FlameWars_MainLayer", "Activity_IceCream_BasePopLayer", "Activity_Shrek_BasePopLayer", "Activity_Totoro_BasePopLayer",
-    "AnimalsRecyclerView", "AnniversaryMainLayer", "AnniversarySubLayer", "ApartmentView",
-    "ApplyHongKongTourLayer", "AroundTheWorldMainLayer", "AutumnMainLayer", "AvatarLayer",
-    "BugAchivement", "BugGame", "BugLevelBase", "BugLevelChoose",
-    "CafeShopLayer", "CandyhouseLayer", "CaribbeanMainLayer", "ChangeRewardLayer",
-    "ChooseVillageHelp", "ChooseVillageLayer", "ChoosingPagesMainLayer", "CommonChristmasFatherGiftLayer",
-    "CropInfoView", "CrowPriestMessageLayer", "CustomerServiceLayer", "CutFruit",
-    "CutFruitAchivement", "CutFruitLevelChoose", "DailyQuestLayer", "DailySignLayer",
-    "DecorateRoomLayer", "DiscountInfoLayer", "DivineGame", "DriftBottleMessageLayer",
+    "AnniversaryMainLayer", "AnniversarySubLayer", "ApplyHongKongTourLayer", "AroundTheWorldMainLayer",
+    "AutumnMainLayer", "AvatarLayer", "BugAchivement", "BugGame",
+    "BugLevelBase", "BugLevelChoose", "CafeShopLayer", "CandyhouseLayer",
+    "CaribbeanMainLayer", "ChangeRewardLayer", "ChooseVillageHelp", "ChooseVillageLayer",
+    "ChoosingPagesMainLayer", "CommonChristmasFatherGiftLayer", "CrowPriestMessageLayer", "CustomerServiceLayer",
+    "CutFruit", "CutFruitAchivement", "CutFruitLevelChoose", "DailyQuestLayer",
+    "DailySignLayer", "DiscountInfoLayer", "DivineGame", "DriftBottleMessageLayer",
     "EasterEggGetRewardLayer", "EasterEggMainLayer", "ExchangeCenterLayer", "FinalRewardAnimation",
     "FirstChargeGiftsLayer", "FishingAchivement", "FishingGame", "FishingLevelChoose",
     "FlyKiteGetRewardLayer", "FlyKiteIntroductionsLayer", "FlyKiteMainLayer", "FriendsViewController",
     "FuncIntroLayer", "GameDataCompareLayer", "GamePlayGoView", "GetItemRewardFromHaiwangLayer",
-    "GetLastRewardLayer", "GiftAndMessageLayer", "GiftLayer", "GiftViewLayer",
-    "GoodsViewLayer", "GreenRiceBallMainLayer", "GreenhouseLayer", "GuessWorldCupMainLayer",
-    "HalloweenMainLayer", "HelpLayer", "HelpQuestLayer", "HouseRecyclerView",
-    "IceSummerMainLayer", "InviteFriendsLayer", "JunkShopLayer", "LeaveMessageLayer",
+    "GetLastRewardLayer", "GiftAndMessageLayer", "GiftLayer", "GreenRiceBallMainLayer",
+    "GreenhouseLayer", "GuessWorldCupMainLayer", "HalloweenMainLayer", "HelpLayer",
+    "HelpQuestLayer", "IceSummerMainLayer", "JunkShopLayer", "LeaveMessageLayer",
     "LeoAdvanceLayer", "Level1", "Level2", "Level3",
     "Level4", "LevelChooseLayer", "LevelUpLayer", "MagicNumberView",
-    "MessageBox", "MessageBoxGift", "MessageViewController", "MessagesLayer",
-    "MinerAchivement", "MinerGame", "MinerLevelChoose", "MiniBase",
-    "MusicHallLayer", "NaramGetTodayRewardLayer", "NaramSpringIntroduceLayer", "NaramSpringMainLayer",
-    "NewRewardsLayer", "NewSceneLevelUp", "NewSceneQuestLayer", "NewSceneStoryLayer", "NewSceneTestLayer",
-    "NewStyleStoreItemsView", "NewStyleStoreMainLayer", "NewStyleStoreMenuView", "NoticeBoardLayer",
-    "OpenTreasureChestMainLayer", "OptionLayer", "OscarDialogueLayer", "PaintingAchivement",
-    "PaintingGame", "PaintingLevelChoose", "PaybackObjectsTableLayer", "PersonalTargetLayer",
-    "Plow", "PlowAchivement", "PlowLevelChoose", "PopularItemsPKAdvanceLayer",
-    "PopularItemsPKMainLayer", "PopularItemsPKVoteLayer", "PromoteSalesMainLayer", "PromoteShowItemsLayer",
-    "QiXiAdvanceLayer", "QuestLayer", "QuestionnaireLayer", "ReceiveGiftLayer",
-    "RegisterView", "RequestCodeLayer", "RestaurantView", "RewardLayer",
+    "MessageBox", "MessageBoxGift", "MinerAchivement", "MinerGame",
+    "MinerLevelChoose", "MiniBase", "NaramGetTodayRewardLayer", "NaramSpringIntroduceLayer",
+    "NaramSpringMainLayer", "NewRewardsLayer", "NewSceneLevelUp", "NewSceneQuestLayer",
+    "NewSceneStoryLayer", "NewSceneTestLayer", "NewStyleStoreItemsView", "NewStyleStoreMainLayer",
+    "NewStyleStoreMenuView", "NoticeBoardLayer", "OpenTreasureChestMainLayer", "OptionLayer",
+    "OscarDialogueLayer", "PaintingAchivement", "PaintingGame", "PaintingLevelChoose",
+    "PersonalTargetLayer", "Plow", "PlowAchivement", "PlowLevelChoose",
+    "PopularItemsPKAdvanceLayer", "PopularItemsPKMainLayer", "PopularItemsPKVoteLayer", "PromoteSalesMainLayer",
+    "PromoteShowItemsLayer", "QiXiAdvanceLayer", "QuestLayer", "QuestionnaireLayer",
+    "ReceiveGiftLayer", "RegisterView", "RequestCodeLayer", "RewardLayer",
     "SeabedSeekingTreasureExchageRewardLayer", "SeabedSeekingTreasureMainLayer", "SeabedSeekingTreasureRuleLayer", "SealExchangeLayer",
-    "SeekViewController", "ShopItemsLayer", "ShoppingView", "ShowActivityRuleLayer",
-    "ShowFreeShellsLayer", "ShowMoreFriendsLayer", "ShowRuleLayer", "SpringPoemGetRewardLayer",
-    "SpringPoemIntroduceLayer", "SpringPoemMainLayer", "SpringPoemPageLayer", "StoryLayer", "TeamTargetLayer",
-    "TestLayer", "TimeQuestLayer", "TimeStoryLayer", "TourLineLayer", "TreasureHuntPopLayer",
-    "TreasureRewardLayer", "VIPFunctionsLayer", "VIPLayer", "VerifyInviteCodeLayer",
-    "VipQuestLayer", "VipStoryLayer", "WashRoomAchievement", "WashRoomGame", "WashRoomLevelChoose",
+    "SharedInterfaceLayer", "ShowActivityRuleLayer", "ShowFreeShellsLayer", "ShowRuleLayer",
+    "SpringPoemGetRewardLayer", "SpringPoemIntroduceLayer", "SpringPoemMainLayer", "SpringPoemPageLayer",
+    "StoryLayer", "TeamTargetLayer", "TestLayer", "TimeQuestLayer",
+    "TimeStoryLayer", "TourLineLayer", "TreasureHuntPopLayer", "TreasureRewardLayer",
+    "VIPFunctionsLayer", "VIPLayer", "VerifyInviteCodeLayer", "VipQuestLayer",
+    "VipStoryLayer", "WashRoomAchievement", "WashRoomGame", "WashRoomLevelChoose",
     "WaterTowerRewardView", "WiltWarningLayer", "XmasMainLayer",
 ];
 
@@ -8586,36 +8789,46 @@ const UI43_OFFSET_CLASSES: &[&str] = &[
 /// 两段都已按 LC_FUNCTION_STARTS 核对,只含该类的函数起点(自检时把这两个类当白名单);段内没有
 /// convertToWorldSpace/convertToNodeSpace/convertToUI 调用,不会引入 +off 误伤;classref 只在 CutFruit、Level1-4。
 const UI43_CODE_RANGES: &[(u32, u32)] = &[
-    (0xb2c0, 0xe890), (0xa70fc, 0xa7eb8), (0xc06c8, 0xc5a30), (0xc92a4, 0xcbda8),
-    (0xde4cc, 0xdf040), (0xf2298, 0xf32b8), (0xfbb64, 0xfbd88), (0xfc628, 0x1001d4),
-    (0x10fdd0, 0x111858), (0x1118b0, 0x112234), (0x123804, 0x123d9c), (0x128844, 0x12ad80),
-    (0x12d698, 0x12dda0), (0x133e4c, 0x1430c0), (0x143b6c, 0x147050), (0x14ce50, 0x151580),
-    (0x152b50, 0x1596f8), (0x159a28, 0x165b38), (0x166388, 0x17d5d0), (0x17d6e8, 0x180b54),
-    (0x180c6c, 0x182f90), (0x186500, 0x18c7e8), (0x18cb90, 0x1900f8), (0x190998, 0x193e24),
-    (0x19c330, 0x19cf10), (0x1a2448, 0x1a3ef8), (0x1a66a8, 0x1a8e58), (0x1ab468, 0x1ae628),
-    (0x1ae6d8, 0x1af850), (0x1b10e4, 0x1b35ec), (0x1b3f58, 0x1b89dc), (0x1baef0, 0x1bd7fc),
-    (0x1cce58, 0x1d4480), (0x1e60b0, 0x1e7814), (0x1eb158, 0x1ef3c4), (0x1efd78, 0x1f49ac),
-    (0x1fe968, 0x203124), (0x210a10, 0x212ec8), (0x212f7c, 0x218dec), (0x233040, 0x23669c),
-    (0x23f050, 0x2401c8), (0x246be8, 0x24a58c), (0x24a618, 0x250a60), (0x2552a8, 0x2573b8),
-    (0x27a92c, 0x27dc40), (0x2c0640, 0x2c3394), (0x2d9ce0, 0x2da998), (0x2ec868, 0x2edf60),
-    (0x2f67b4, 0x2f6b90), (0x2f8058, 0x2f8a20), (0x3012d8, 0x3029d4), (0x30b920, 0x30cc74),
-    (0x30f3a8, 0x310548), (0x3105d4, 0x318c98), (0x323b08, 0x326828), (0x32b660, 0x32e130),
-    (0x32ff58, 0x331298), (0x331700, 0x332c88), (0x3334c0, 0x333f78), (0x336388, 0x339c00),
-    (0x339c90, 0x33f69c), (0x3435f4, 0x345fcc), (0x352d60, 0x353fb0), (0x35645c, 0x3573f8),
-    (0x358310, 0x35e040), (0x36a144, 0x36a584), (0x3700cc, 0x371028), (0x371088, 0x374028),
-    (0x375e78, 0x378800), (0x379578, 0x37aac4), (0x37ae84, 0x37cadc), (0x37dd08, 0x37f930),
-    (0x37fa18, 0x381138), (0x392ba8, 0x396c68), (0x396e98, 0x39da08), (0x3a0010, 0x3a19b4),
-    (0x3a3e58, 0x3a50b8), (0x3a8938, 0x3aba8c), (0x3ae4e0, 0x3b2cc8), (0x3b4130, 0x3b90f4),
-    (0x3b9130, 0x3be850), (0x3c1400, 0x3ca780), (0x3ca988, 0x3d8b40), (0x3da020, 0x3db924),
-    (0x3dc180, 0x3dd244), (0x3df49c, 0x3e0418), (0x3e1038, 0x3e300c), (0x3e39ac, 0x3e702c),
-    (0x3ece50, 0x3ed52c), (0x3edd00, 0x3f6a10), (0x3f6e84, 0x3fff5c), (0x4000a0, 0x4017c8),
-    (0x4019a8, 0x413914), (0x4146e8, 0x414d54), (0x4151c4, 0x41592c), (0x416570, 0x41dc20),
-    (0x41dce0, 0x4229e8), (0x428e88, 0x42f488), (0x4317b4, 0x432ca4), (0x433f28, 0x43aff4),
+    (0xb2c0, 0xe890), (0xa70fc, 0xa7eb8), (0xc92a4, 0xcbda8), (0xde4cc, 0xdf040),
+    (0xf2298, 0xf32b8), (0xfbb64, 0xfbd88), (0xfc628, 0x1001d4), (0x10fdd0, 0x111858),
+    (0x1118b0, 0x112234), (0x123804, 0x123d9c), (0x128844, 0x12ad80), (0x12d698, 0x12dda0),
+    (0x133e4c, 0x1430c0), (0x143b6c, 0x147050), (0x14ce50, 0x151580), (0x152b50, 0x1596f8),
+    (0x159a28, 0x165b38), (0x166388, 0x17d5d0), (0x17d6e8, 0x180b54), (0x180c6c, 0x182f90),
+    (0x18cb90, 0x18e6f8), (0x190998, 0x193e24), (0x19c330, 0x19cf10), (0x1a47b4, 0x1a66a8),
+    (0x1ab468, 0x1ae628), (0x1b10e4, 0x1b35ec), (0x1baef0, 0x1bd7fc), (0x1cce58, 0x1cf480),
+    (0x1d1f84, 0x1d4480), (0x1e60b0, 0x1e7814), (0x1eb158, 0x1ef3c4), (0x1efd78, 0x1f49ac),
+    (0x1fe968, 0x203124), (0x212f7c, 0x218dec), (0x233040, 0x23669c), (0x23f050, 0x2401c8),
+    (0x2552a8, 0x2573b8), (0x27a92c, 0x27dc40), (0x2c0640, 0x2c3394), (0x2d9ce0, 0x2da998),
+    (0x2ec868, 0x2edf60), (0x2f67b4, 0x2f6b90), (0x2f8058, 0x2f8a20), (0x3012d8, 0x3029d4),
+    (0x30b920, 0x30cc74), (0x30f3a8, 0x310548), (0x3105d4, 0x318c98), (0x32b660, 0x32e130),
+    (0x32ff58, 0x331298), (0x331700, 0x332c88), (0x3334c0, 0x333f78), (0x339c90, 0x33f69c),
+    (0x3435f4, 0x345fcc), (0x352d60, 0x353fb0), (0x35645c, 0x3573f8), (0x358310, 0x35e040),
+    (0x36a144, 0x36a584), (0x3700cc, 0x371028), (0x371088, 0x374028), (0x375e78, 0x378800),
+    (0x379578, 0x37aac4), (0x37ae84, 0x37cadc), (0x37dd08, 0x37f930), (0x37fa18, 0x381138),
+    (0x392ba8, 0x396c68), (0x396e98, 0x39da08), (0x3a0010, 0x3a19b4), (0x3a3e58, 0x3a50b8),
+    (0x3a8938, 0x3aba8c), (0x3ae4e0, 0x3b2cc8), (0x3b4130, 0x3b90f4), (0x3b9130, 0x3be850),
+    (0x3c1400, 0x3ca780), (0x3ca988, 0x3d8b40), (0x3da020, 0x3db924), (0x3dc180, 0x3dd244),
+    (0x3df49c, 0x3e0418), (0x3e1038, 0x3e300c), (0x3e39ac, 0x3e702c), (0x3ece50, 0x3ed52c),
+    (0x3edd00, 0x3f6a10), (0x3f6e84, 0x3fff5c), (0x4019a8, 0x40e7e0), (0x410960, 0x413914),
+    (0x4146e8, 0x414d54), (0x4151c4, 0x41592c), (0x416570, 0x41dc20), (0x41dce0, 0x4229e8),
+    (0x428e88, 0x42f488), (0x4317b4, 0x432ca4), (0x433f28, 0x43aff4),
 ];
 fn ui43_lr_in_wl(lr: u32) -> bool {
     let i = UI43_CODE_RANGES.partition_point(|&(s, _)| s <= lr);
     i > 0 && lr < UI43_CODE_RANGES[i - 1].1
 }
+
+/// [2026-10-08 第十二轮] 滚动表格命中判定里 convertToWorldSpace: 的返回地址(LR,已去 Thumb 位)。
+/// -[CCScrollView ccTouchBegan:withEvent:]@0x8fb5c 与 -[CCScrollView ccTouchMoved:withEvent:]@0x8fd70 都是:
+/// 触点 convertTouchToNodeSpace: 再 convertToWorldSpace: 得世界坐标,然后 CGRectContainsPoint({position, viewSize}, 世界点)。
+/// position 是【父层坐标】,原版根层在 (0,0),父层坐标 = 世界坐标;UI43 v2 把根层整体右移 off 后,同一个点的世界坐标
+/// 比父层坐标大 off,判定框等于左移了 off:
+///   · 选关表格(矿洞/切水果/耕地/拍虫子/画画)右边超出 1024−off 的格子按下被拒 → iPhone(off=323)矿洞第 4 关点不了;
+///   · 商店商品表格的假判定框左移 323,盖住左边详情区的「立即购买」,表格(按下即吞)把触摸截走 → 黄金岛买不了东西。
+/// 1188 宽(off=82)下错位小,按钮和格子大多还在判定框内,所以以前没暴露。
+/// 修法:这两处的世界坐标在表格挂在已右移根层下时 x−off,换回原版的设计世界坐标,与 position 同一坐标系。
+/// CCScrollView 不在白名单代码段(cocos2d 类),所以单列;不在右移根层下的表格(世界场景等)不动。
+const UI43_SCROLL_HIT_LRS: [u32; 2] = [0x8fb60, 0x8fd74];
 
 /// [MoleWorld 宽屏适配·居中偏移] 4:3 虚拟窗口整体右移量 = (真实 landscape 宽 − 1024) / 2。
 /// 1188 宽 → 82pt;原生 4:3(1024)→ 0(不偏移)。
@@ -8665,7 +8878,8 @@ fn ui43_is_kind(env: &Environment, obj: id, want: &str) -> bool {
 }
 
 /// [MoleWorld 宽屏适配·居中偏移] 一次性注册本模块用到的选择子。
-struct Ui43Sels {
+#[derive(Clone, Copy)]
+pub(crate) struct Ui43Sels {
     pos: SEL,
     set_pos: SEL,
     cs: SEL,
@@ -8680,8 +8894,12 @@ struct Ui43Sels {
     set_ap: SEL,
 }
 fn ui43_sels(env: &mut Environment) -> Ui43Sels {
+    // 宽屏场景添加精灵和拖动列表都会走这里。同一运行环境里的选择子一经注册就不会改变。
+    if let Some(sels) = env.objc.ui43_sels {
+        return sels;
+    }
     let mut r = |n: &str| env.objc.register_host_selector(n.to_string(), &mut env.mem);
-    Ui43Sels {
+    let sels = Ui43Sels {
         pos: r("position"),
         set_pos: r("setPosition:"),
         cs: r("contentSize"),
@@ -8694,15 +8912,17 @@ fn ui43_sels(env: &mut Environment) -> Ui43Sels {
         parent: r("parent"),
         rel_ap: r("isRelativeAnchorPoint"),
         set_ap: r("setAnchorPoint:"),
-    }
+    };
+    env.objc.ui43_sels = Some(sels);
+    sels
 }
 
-/// [MoleWorld 宽屏适配·诊断] [UI43] 逐节点日志:MOLE_UI43_DEBUG=1 开、=0 关。
-/// **iOS 真机默认开**(没有环境变量,而 v2 虚拟世界方案仍在验收期;量很小:面板进场/铺底/子视图右移
-/// 各一行,坐标换算前 40 次 + 之后每 200 次一行)。桌面默认关。验收结束后把 iOS 也改回默认关。
+/// [MoleWorld 宽屏适配·诊断] [UI43] 逐节点日志:MOLE_UI43_DEBUG=1 才开。
+/// [2026-12-24 第二十轮] iOS 以前默认开着(方案验收期没有别的办法看日志),现在各平台一律默认关;原先单独给逐触摸日志
+/// 用的 ui43_debug_touch 也就不需要了。
 fn ui43_debug() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *S.get_or_init(|| std::env::var("MOLE_UI43_DEBUG").map(|v| v != "0").unwrap_or(cfg!(target_os = "ios")))
+    *S.get_or_init(|| std::env::var("MOLE_UI43_DEBUG").is_ok_and(|v| v != "0"))
 }
 
 /// [MoleWorld 宽屏适配·诊断] 对象的运行时类名(nil → "nil")。
@@ -8746,19 +8966,32 @@ fn ui43_stretch_child(env: &mut Environment, ch: id, off: f32, real_w: f32, s: &
     }
     let cs: CGSize = msg_send(env, (ch, s.cs));
     let sx: f32 = msg_send(env, (ch, s.sx));
+    // [2026-12-25 第二十轮] 「拉姆家园」表格框的上边线是 7 点宽的小图横向放大 136 倍(-[ExchangeCenterLayer init]@0x375f14),
+    // 左右边框和圆角都留在设计区里。它不是通栏底图,拉到整屏会从屏幕这头画到那头,还盖掉左上圆角。
+    if cs.width == 7.0 && sx == 136.0 {
+        return;
+    }
     let kids: id = msg_send(env, (ch, s.children));
     let nkids: crate::mem::GuestUSize = if kids == nil {
         0
     } else {
         msg_send(env, (kids, s.count))
     };
-    if !(cs.width * sx >= 900.0 && cs.width > 1.0 && nkids == 0) {
+    // [2026-12-24 第二十轮] 小游戏的暂停遮罩(-[MiniBase init]@0xf231c)、收礼弹框的遮罩是 1×1 的图放大成 1024×768,
+    // 以前被“宽度大于 1”挡掉,宽屏上一暂停只暗中间 1024,两侧亮着。
+    let full_width = cs.width * sx >= 900.0 && cs.width >= 1.0;
+    // [2026-12-25 第二十轮] 第一次进占卜屋的介绍板:全屏暗幕上挂着说明图,不是叶子节点;只把色块扩到整屏,子节点不动。
+    if full_width && nkids != 0 && ui43_is_kind(env, ch, "DivineIntroduceLayer") {
+        ui43_extend_color_quad(env, ch, off, real_w, s);
+        return;
+    }
+    if !(full_width && nkids == 0) {
         return;
     }
     let pos: CGPoint = msg_send(env, (ch, s.pos));
     let ap: CGPoint = msg_send(env, (ch, s.ap));
     let rel: bool = msg_send(env, (ch, s.rel_ap));
-    // [2026-09-16] 只拉宽、不压窄:本来就不窄于真实宽的底图(宽屏宽版底图 X_wide.png 是 1792 宽;
+    // [2026-09-16] 只拉宽、不压窄:本来就不窄于真实宽的底图(宽屏宽版底图 X_wide.png 是 1846 宽;
     //   头像面板底图游戏自己拉到 1228.8)以前也按 real_w/cs.w 重设 scaleX,会被横向压扁——
     //   钓鱼 fishbgiPad_wide.png 被压到 0.66 倍。这类图保持原缩放,只在没盖住整屏时平移补齐
     //   (局部坐标需要盖住 [−off, real_w−off]);左右边缘按与下面同一套 nodeToParentTransform 公式、
@@ -8787,6 +9020,18 @@ fn ui43_stretch_child(env: &mut Environment, ch: id, off: f32, real_w: f32, s: &
                 cname, eff_w, sx, left, shift
             );
         }
+        return;
+    }
+    // [2026-12-14] 纯色全屏层(CCLayerColor,不含渐变层)不拉伸、不挪位置,改为把色块四边形扩到整屏(与根层同一做法)。
+    // 占卜屋抽球弹框的暗色遮罩建在屏外 (1024,768),显示时游戏再把它挪回 (0,0):按「挂上去那一刻」拉伸并挪到 −off 的做法
+    // 被这次挪位冲掉,遮罩右移 off,左侧一条没盖住(1670 宽实测左边 323 点是亮的)。色块四边形按局部坐标 [−off, 真实宽−off]
+    // 写,游戏之后怎么设位置、锚点都盖满整屏;停在屏外时仍在屏外。
+    if !rel
+        && (sx - 1.0).abs() < 0.001
+        && ui43_is_kind(env, ch, "CCLayerColor")
+        && !ui43_is_kind(env, ch, "CCLayerGradient")
+    {
+        ui43_extend_color_quad(env, ch, off, real_w, s);
         return;
     }
     let nx = if rel {
@@ -8857,6 +9102,47 @@ fn ui43_has_shifted_ancestor(env: &mut Environment, node: id, s: &Ui43Sels) -> b
     false
 }
 
+/// 切水果末关会露在原屏右边，四种小游戏的选关表左滑后也会有格子露在左边。只接受已显示的格子，
+/// 不让两侧空白或商店底板占住手指。表在选关层原点，容器随拖动改变位置。
+fn level_table_hit(env: &mut Environment, table: id, s: &Ui43Sels, point: CGPoint) -> bool {
+    if !ui43_is_kind(env, table, "CCTableView") {
+        return false;
+    }
+    let parent: id = msg_send(env, (table, s.parent));
+    if parent == nil
+        || !matches!(
+            env.objc.get_class_name(crate::objc::ObjC::read_isa(parent, &env.mem)),
+            "CutFruitLevelChoose" | "MinerLevelChoose" | "PlowLevelChoose" | "BugLevelChoose"
+        )
+    {
+        return false;
+    }
+    let container: id = crate::msg![env; table container_];
+    if container == nil {
+        return false;
+    }
+    let origin: CGPoint = msg_send(env, (container, s.pos));
+    let cells: id = msg_send(env, (container, s.children));
+    if cells == nil {
+        return false;
+    }
+    let count: crate::mem::GuestUSize = msg_send(env, (cells, s.count));
+    for i in 0..count {
+        let cell: id = msg_send(env, (cells, s.oai, i));
+        if cell == nil {
+            continue;
+        }
+        let pos: CGPoint = msg_send(env, (cell, s.pos));
+        let size: CGSize = msg_send(env, (cell, s.cs));
+        let x = point.x - origin.x - pos.x;
+        let y = point.y - origin.y - pos.y;
+        if x >= 0.0 && x < size.width && y >= 0.0 && y < size.height {
+            return true;
+        }
+    }
+    false
+}
+
 /// [MoleWorld 宽屏适配·居中偏移 v2] `onEnter` 拦截:白名单 UI **根层**(祖先链里没有已右移的层)进场 →
 /// 自身 position.x += off(整棵子树居中)+ 登记 + 铺底(CCLayerColor 四边形外扩 / 全宽背景子节点拉伸)。
 /// 已登记的根层重新进场只补一次色块外扩(游戏可能中途 setContentSize: 把四边形缩回设计宽);
@@ -8890,11 +9176,44 @@ fn ui43_center_on_enter(env: &mut Environment) {
         });
         ui43_root_add(rb);
     }
+    if !already {
+        // [2026-12-24 第二十轮] 层自己的缩放绕 contentSize 中点进行,CCLayer 的 contentSize 是真实屏宽,内容却按 1024 设计宽摆放:
+        // 提示框 MessageBox 自带 1.2 倍放大,1664 宽的屏上整个框往左偏 64 点。把缩放支点挪到设计区中点;
+        // 非相对锚点的层不缩放时,锚点不影响位置。
+        let rel: bool = msg_send(env, (recv, s.rel_ap));
+        let cs: CGSize = msg_send(env, (recv, s.cs));
+        let ap: CGPoint = msg_send(env, (recv, s.ap));
+        if !rel && cs.width > UI43_W + 0.5 && (ap.x - 0.5).abs() < 0.001 {
+            let np = CGPoint { x: UI43_W / 2.0 / cs.width, y: ap.y };
+            let _: () = msg_send(env, (recv, s.set_ap, np));
+        }
+    }
     if !nested && ui43_is_kind(env, recv, "CCLayerColor") {
         ui43_extend_color_quad(env, recv, off, real_w, &s);
+    } else if nested && ui43_is_kind(env, recv, "CCLayerColor") {
+        // [2026-10-28 第十四轮审计 #10] 嵌套在已右移根层下的全屏半透明遮罩(海底寻宝规则/兑换、活动规则、环游世界路线、
+        //   春天的诗介绍/领奖、加勒比寻宝弹层等九个类,都是 [super initWithColor:0xc8141414])。initWithColor: 自己取 winSize
+        //   (真实宽),色块盖的是世界 [原点, 原点+宽],左边 [0, 原点] 那条竖条没被遮住,在原点处有一条硬边。
+        //   按它在世界坐标里的原点外扩到整屏 [0, real_w];只认宽 ≥ 900 的全屏遮罩,小色块不动。
+        let cs: CGSize = msg_send(env, (recv, s.cs));
+        if cs.width >= 900.0 {
+            let to_world = env
+                .objc
+                .register_host_selector("convertToWorldSpace:".to_string(), &mut env.mem);
+            let wp: CGPoint = msg_send(env, (recv, to_world, CGPoint { x: 0.0, y: 0.0 }));
+            if wp.x > 0.5 && wp.x < real_w {
+                ui43_extend_color_quad(env, recv, wp.x, real_w, &s);
+            }
+        }
     }
     if !already && !nested {
-        let children: id = msg_send(env, (recv, s.children));
+        // [2026-12-24 第二十轮] 徽章收藏夹的木框是上中下三块拼的,底块挂着计数文字、不算叶子不会被拉伸,只拉上面两块就上下错位,
+        // 所以这一页不拉伸,整页按 1024 设计宽居中(ui43_on_add_child 里同样跳过)。
+        let children: id = if ui43_is_kind(env, recv, "AchieveSystemLayer") {
+            nil
+        } else {
+            msg_send(env, (recv, s.children))
+        };
         if children != nil {
             let n: crate::mem::GuestUSize = msg_send(env, (children, s.count));
             for i in 0..n {
@@ -8904,6 +9223,7 @@ fn ui43_center_on_enter(env: &mut Environment) {
                 }
             }
         }
+        ui43_fill_fishing(env, recv, off, &s);
     }
     if ui43_debug() {
         let cn = ui43_cls_name(env, recv);
@@ -8914,6 +9234,468 @@ fn ui43_center_on_enter(env: &mut Environment) {
             cn, rb, pn,
             if nested { "NESTED(skip)" } else if already { "ROOT(done)" } else { "ROOT-SHIFT" }
         );
+    }
+    for (i, v) in saved.iter().enumerate() {
+        env.cpu.regs_mut()[i] = *v;
+    }
+}
+
+/// [2026-12-24 第二十轮] 钓鱼小游戏里把东西摆到(或移到)屏幕边外的调用点,返回地址已去 Thumb 位。
+#[inline]
+fn fishing_edge_site(lr: u32) -> bool {
+    // 每条消息都要过这一关,先用地址范围筛掉绝大多数。
+    (0x15a0e8..=0x1a44b2).contains(&lr) && matches!(
+        lr,
+        0x1a44b2 | 0x15a34e | 0x15f568 // setPosition::鱼入场、云绕回左边、潜水小人入场
+            | 0x1602c2 | 0x15ff0a | 0x16015e | 0x1601c2 // moveFishes: 第一段
+            | 0x1602e2 | 0x16017a // moveFishes: 第二段(游出屏幕)
+            | 0x1604f4 // moveFishes: 单段横穿
+            | 0x160732 | 0x160bcc // goldFishMove:、moveWasts:
+            | 0x15a0e8 | 0x15a266 // cloudsMove
+            | 0x15f652 | 0x164708 // 潜水小人游过去、游回来
+    )
+}
+
+/// [2026-12-24 第二十轮] “左左右右”里按背景图宽度或 winSize 摆东西的调用点,返回地址已去 Thumb 位。
+#[inline]
+fn washroom_edge_site(lr: u32) -> bool {
+    matches!(lr, 0x3588a8 | 0x35bd5c | 0x35bdc2)
+}
+
+/// [2026-12-24 第二十轮] “左左右右”小游戏的摆放位置。返回 true = 消息已在这里完成。
+/// · 右边的粉色卡车摆在“背景图宽 − 100”(-[WashRoomGame setBg]@0x358640):背景换成宽版以后被推到 1746,整辆车跑出屏幕,
+///   只剩背景里的车门洞和台阶。扣掉宽版多出来的宽度,回到 924。
+/// · 海上的三条帆船漂到 winSize.宽 + 船宽 就跳回 −船宽(-[WashRoomGame updateMiniGame:]@0x35ba68),宽屏上在海面中间
+///   凭空消失又凭空冒出来。改成过了真实右边才跳、跳到真实左边外。
+fn washroom_edge_fix(env: &mut Environment, sel: SEL, sb: u32, s: &Ui43FastSels) -> bool {
+    let regs = *env.cpu.regs();
+    let lr = regs[14] & !1u32;
+    // 底图打在图集里,4:3 的屏幕也是宽版,同样要扣。
+    if lr == 0x3588a8 && sb == s.set_pos {
+        let x = f32::from_bits(regs[2]);
+        if x > UI43_W {
+            env.cpu.regs_mut()[2] = (x - (WIDE_BG_W - UI43_W)).to_bits();
+        }
+        return false;
+    }
+    let off = ui43_offset_x(env);
+    if off < 1.0 || !ui43_mode() {
+        return false;
+    }
+    match lr {
+        // 只有“过没过右边”这一次读位置要扣掉右移量(stret:r0=缓冲区, r1=船)。
+        0x35bd5c if sb == s.pos => {
+            let boat: id = Ptr::from_bits(regs[1]);
+            let mut p: CGPoint = ui43_inner(env, |env| msg_send(env, (boat, sel)));
+            p.x -= off;
+            env.mem.write(MutPtr::<CGPoint>::from_bits(regs[0]), p);
+            true
+        }
+        0x35bdc2 if sb == s.set_pos => {
+            let x = f32::from_bits(regs[2]);
+            env.cpu.regs_mut()[2] = (x - off).to_bits();
+            false
+        }
+        _ => false,
+    }
+}
+
+thread_local! {
+    /// moveFishes: 第一段移动的时长被放大了多少倍;原版第二段用的是同一个时长。
+    static FISHING_LEG: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+
+/// [2026-12-24 第二十轮] 钓鱼小游戏:鱼、垃圾、云、潜水小人的进场点和退场点都是拿 winSize.宽 算在屏幕外的(原版在 4 吋 iPhone 上
+/// 就是这样自动变宽)。宽屏下 winSize 对小游戏报 1024,这些点落在画面里,鱼就从海中间冒出来、游到一半消失,小人停在右边露半截。
+/// 这里在调用处把参数换算成“拿真实屏宽 W 算”的结果,坐标仍是根层局部坐标(屏幕左边 = −off,右边 = 1024 + off):
+/// 屏幕内的目标点按比例铺开,时长按新旧路程之比放大,游动速度不变。只改寄存器,随后照常执行原方法。
+fn fishing_edge_fix(env: &mut Environment, is_move: bool) {
+    let off = ui43_offset_x(env);
+    if off < 1.0 || !ui43_mode() {
+        return;
+    }
+    let regs = *env.cpu.regs();
+    let lr = regs[14] & !1u32;
+    if !is_move {
+        let x = f32::from_bits(regs[2]);
+        let nx = match lr {
+            0x1a44b2 if x > UI43_W => x + off,
+            0x1a44b2 if x >= 0.0 => return,
+            0x1a44b2 | 0x15a34e | 0x15f568 => x - off,
+            _ => return,
+        };
+        env.cpu.regs_mut()[2] = nx.to_bits();
+        return;
+    }
+    // +[CCMoveTo actionWithDuration:position:](r2=时长, r3=x, [sp]=y)
+    let t = f32::from_bits(regs[2]);
+    let x = f32::from_bits(regs[3]);
+    let y: f32 = env.mem.read(ConstPtr::<f32>::from_bits(regs[13]));
+    let (nx, k) = match lr {
+        // 目标点落在整个屏宽上:x 按比例铺开,时长跟着路程走。鱼对象:moveFishes: 存在 [sp+0x24],另两处在 r11。
+        0x1602c2 | 0x15ff0a | 0x16015e | 0x1601c2 | 0x160732 | 0x160bcc => {
+            let fish: id = if lr == 0x160732 || lr == 0x160bcc {
+                Ptr::from_bits(regs[11])
+            } else {
+                env.mem.read(ConstPtr::<id>::from_bits(regs[13] + 0x24))
+            };
+            if fish == nil {
+                return;
+            }
+            let pos = env
+                .objc
+                .register_host_selector("position".to_string(), &mut env.mem);
+            let p: CGPoint = ui43_inner(env, |env| msg_send(env, (fish, pos)));
+            env.cpu.regs_mut()[0..4].copy_from_slice(&regs[0..4]);
+            let nx = x * (UI43_W + 2.0 * off) / UI43_W - off;
+            let (px, py) = (p.x, p.y);
+            let (d0, d1) = ((x - px).hypot(y - py), (nx - px).hypot(y - py));
+            let k = if d0 > 1.0 { d1 / d0 } else { 1.0 };
+            FISHING_LEG.with(|c| c.set(k));
+            (nx, k)
+        }
+        // 第二段的目标是 winSize.宽 − 鱼.x,鱼已经摆在真实屏幕外,目标自动正确。
+        0x1602e2 | 0x16017a => (x, FISHING_LEG.with(|c| c.get())),
+        // 单段横穿:目标同上;从左往右时原版按 winSize.宽 − 鱼.x 算路程,比真实路程少 off。
+        0x1604f4 => (x, if x > 1.0 { (x + off) / x } else { 1.0 }),
+        // 云:从左边外飘到右边外,一趟 2x − 1024。
+        0x15a0e8 | 0x15a266 => {
+            let d = 2.0 * x - UI43_W;
+            (x + off, if d > 1.0 { (d + 2.0 * off) / d } else { 1.0 })
+        }
+        // 潜水小人去程:目标 = |起点.x| + winSize.宽,起点已左移,目标自动正确。
+        0x15f652 => {
+            let d = 2.0 * x - UI43_W;
+            (x, if d > 2.0 * off + 1.0 { d / (d - 2.0 * off) } else { 1.0 })
+        }
+        // 潜水小人回程:目标是写死的 −400。
+        0x164708 => {
+            let d = UI43_W - 2.0 * x;
+            (x - off, if d > 1.0 { (d + 2.0 * off) / d } else { 1.0 })
+        }
+        _ => return,
+    };
+    let r = env.cpu.regs_mut();
+    r[2] = (t * k).to_bits();
+    r[3] = nx.to_bits();
+}
+
+/// [2026-12-24 第二十轮] 钓鱼的选关页和游戏页:海浪是 512 宽的图拼的,只够盖 1024 设计宽,宽屏两侧各缺一截(选关页两头断开,
+/// 游戏页海面时不时露出底图),用同一张图两侧各补一块(-[FishingLevelChoose init]@0x166388 给更宽的 iPhone 5 屏补第三块就是
+/// 这个做法);两丛珊瑚的图外侧是直边、本来贴着屏幕边,挪到真实屏幕边。右移量最大 409.5,小于一块浪的 512,一侧一块就够。
+/// 海浪、珊瑚只在 -[FishingGame setBg]@0x15b320 里建,没有触摸判定。只认这两个类和固定尺寸,认不出就什么都不做。
+fn ui43_fill_fishing(env: &mut Environment, recv: id, off: f32, s: &Ui43Sels) {
+    let game = ui43_is_kind(env, recv, "FishingGame");
+    if !game && !ui43_is_kind(env, recv, "FishingLevelChoose") {
+        return;
+    }
+    let children: id = msg_send(env, (recv, s.children));
+    if children == nil {
+        return;
+    }
+    let n: crate::mem::GuestUSize = msg_send(env, (children, s.count));
+    // 先收齐再动手:补图会改子节点数组。
+    let mut kids: Vec<id> = Vec::new();
+    for i in 0..n {
+        let ch: id = msg_send(env, (children, s.oai, i));
+        if ch != nil && ui43_is_kind(env, ch, "CCSprite") {
+            kids.push(ch);
+        }
+    }
+    for ch in kids {
+        let cs: CGSize = msg_send(env, (ch, s.cs));
+        let pos: CGPoint = msg_send(env, (ch, s.pos));
+        let (w, h, x, y) = (cs.width, cs.height, pos.x, pos.y);
+        if (w - 512.0).abs() < 0.5 {
+            if !game {
+                // 选关页:两块从 x=0、512 排起,照左边那块补。
+                if x.abs() < 0.5 {
+                    for nx in [-512.0f32, 1024.0] {
+                        ui43_clone_sprite(env, ch, recv, CGPoint { x: nx, y }, s);
+                    }
+                }
+                continue;
+            }
+            // 游戏页:每块浪带一块副本(在左或在右),两头各再接一块,跟着主块一起动。
+            let subs: id = msg_send(env, (ch, s.children));
+            let m: crate::mem::GuestUSize = if subs == nil {
+                0
+            } else {
+                msg_send(env, (subs, s.count))
+            };
+            if m == 0 {
+                continue;
+            }
+            let copy: id = msg_send(env, (subs, s.oai, 0 as crate::mem::GuestUSize));
+            let p: CGPoint = msg_send(env, (copy, s.pos));
+            let (px, py) = (p.x, p.y);
+            let xs = if px < 256.0 {
+                [px - 512.0, px + 1024.0]
+            } else {
+                [px - 1024.0, px + 512.0]
+            };
+            for nx in xs {
+                ui43_clone_sprite(env, copy, ch, CGPoint { x: nx, y: py }, s);
+            }
+        } else if game
+            && (w - 358.0).abs() < 0.5
+            && (h - 230.0).abs() < 0.5
+            && (x - 179.0).abs() < 2.0
+        {
+            let _: () = msg_send(env, (ch, s.set_pos, CGPoint { x: x - off, y }));
+        } else if game
+            && (w - 293.0).abs() < 0.5
+            && (h - 239.0).abs() < 0.5
+            && (x - 877.0).abs() < 2.0
+        {
+            let _: () = msg_send(env, (ch, s.set_pos, CGPoint { x: x + off, y }));
+        }
+    }
+}
+
+/// 用同一张纹理再建一块精灵,锚点与层级照抄,挂到 `parent` 的 `at` 处。
+fn ui43_clone_sprite(env: &mut Environment, src: id, parent: id, at: CGPoint, s: &Ui43Sels) {
+    let mut r = |n: &str| env.objc.register_host_selector(n.to_string(), &mut env.mem);
+    let (tex_s, make_s, z_s, add_s) = (
+        r("texture"),
+        r("spriteWithTexture:"),
+        r("zOrder"),
+        r("addChild:z:"),
+    );
+    let tex: id = msg_send(env, (src, tex_s));
+    let cls = env.objc.get_known_class("CCSprite", &mut env.mem);
+    if tex == nil || cls == nil {
+        return;
+    }
+    let sp: id = msg_send(env, (cls, make_s, tex));
+    if sp == nil {
+        return;
+    }
+    let ap: CGPoint = msg_send(env, (src, s.ap));
+    let z: i32 = msg_send(env, (src, z_s));
+    let _: () = msg_send(env, (sp, s.set_ap, ap));
+    let _: () = msg_send(env, (sp, s.set_pos, at));
+    let _: () = msg_send(env, (parent, add_s, sp, z));
+}
+
+/// [2026-12-24 第二十轮] 宽屏:拍照相框的上下两条补到左右两条。-[CameraLayer table:cellTouched:]@0xabd58 把 9000x_top.png 按
+/// 1024 宽的屏幕居中放在顶、底,横向只放大 1.05 倍(0xac1c0/0xac1ca;原版给 4 吋 iPhone 的宽屏另用 1.3 倍),左右两条却按真实宽
+/// 贴边,逻辑宽 1664 时两头各空约 200 点没有边框。有效宽加上多出来的屏宽,两头离屏幕边的距离就和 4:3 时一样。
+/// 只认把上下两条挂到相框上的两处调用(返回地址 0xac200、0xac20a)。
+fn photo_frame_fit(env: &mut Environment) {
+    let strip: id = Ptr::from_bits(env.cpu.regs()[2]);
+    let off = ui43_offset_x(env);
+    if strip == nil || off < 1.0 {
+        return;
+    }
+    let saved = [
+        env.cpu.regs()[0],
+        env.cpu.regs()[1],
+        env.cpu.regs()[2],
+        env.cpu.regs()[3],
+    ];
+    let s = ui43_sels(env);
+    let cs: CGSize = msg_send(env, (strip, s.cs));
+    if cs.width > 1.0 {
+        let sx: f32 = msg_send(env, (strip, s.sx));
+        let _: () = msg_send(env, (strip, s.set_sx, sx + 2.0 * off / cs.width));
+    }
+    for (i, v) in saved.iter().enumerate() {
+        env.cpu.regs_mut()[i] = *v;
+    }
+}
+
+/// [2026-12-24 第二十轮] 宽屏:拍照相框的抽屉。-[CameraLayer initVipPhotoFrame]@0xaac78 把列表的可见宽写死成 5 格
+/// (1045,从 x=70 起),4:3 时正好铺到屏幕外,第六个相框要往左拖才露出来;宽屏上六个全看得见,第六个却在可见宽以外,
+/// 点了没反应。可见宽改成抽屉两头包角之间的真实宽度(屏宽 − 140),放得下时照原版的写法关掉拖动。抽屉顶边的木纹条是
+/// 4 点宽的图固定放大 300 倍(0xab00e,共 1200),宽屏上两头各缺一截,补到屏宽。两处调用:建表(返回地址 0xab1d2,
+/// r3=可见宽)和装数据(0xab372,r11=CameraLayer,这时抽屉的各块都已挂好)。4:3 不变。
+fn photo_list_fit(env: &mut Environment, lr: u32) {
+    let win_w = UI43_W + 2.0 * ui43_offset_x(env);
+    let view_w = win_w - 140.0;
+    let regs = *env.cpu.regs();
+    if lr == 0xab1d2 {
+        if view_w > f32::from_bits(regs[3]) {
+            env.cpu.regs_mut()[3] = view_w.to_bits();
+        }
+        return;
+    }
+    let table: id = Ptr::from_bits(regs[0]);
+    let layer: id = Ptr::from_bits(regs[11]);
+    if win_w < UI43_W + 1.0 || table == nil || layer == nil || !ui43_is_kind(env, layer, "CameraLayer") {
+        return;
+    }
+    let ivar = |name: &str| -> id {
+        match env.objc.object_lookup_ivar(&env.mem, layer, &name.to_string()) {
+            Some(slot) => env.mem.read(slot.cast()),
+            None => nil,
+        }
+    };
+    let (drawer, frames) = (ivar("frameNode_"), ivar("photoFrameArray_"));
+    if drawer == nil || frames == nil {
+        return;
+    }
+    let s = ui43_sels(env);
+    let children: id = msg_send(env, (drawer, s.children));
+    let n: u32 = msg_send(env, (children, s.count));
+    for i in 0..n {
+        let child: id = msg_send(env, (children, s.oai, i));
+        let cs: CGSize = msg_send(env, (child, s.cs));
+        let sx: f32 = msg_send(env, (child, s.sx));
+        if sx == 300.0 && cs.width > 0.0 && cs.width * sx < win_w {
+            let _: () = msg_send(env, (child, s.set_sx, win_w / cs.width));
+        }
+    }
+    let cell_class = env.objc.get_known_class("PhotoFrameCell", &mut env.mem);
+    let cell_size = env.objc.register_host_selector("cellSize".to_string(), &mut env.mem);
+    let drag = env.objc.register_host_selector("Drag:".to_string(), &mut env.mem);
+    let cell: CGSize = msg_send(env, (cell_class, cell_size));
+    let cells: u32 = msg_send(env, (frames, s.count));
+    if cells as f32 * cell.width <= view_w {
+        let _: () = msg_send(env, (table, drag, false));
+    }
+    env.cpu.regs_mut()[0..4].copy_from_slice(&regs[0..4]);
+}
+
+/// [2026-12-24 第二十轮] 宽屏:进村时把镜头夹进可活动范围。-[VillageLayer resetPosAndZoom]@0x338b8 把初始位置写死在 x=−1438
+/// (按 1024 宽的屏幕定的),而没扩过地的村庄可活动范围只有 x 540~2400(-[VillageLayer setAreas]@0x33bb4)。1664 宽的屏幕
+/// 右边多露出约 700 点,房子全挤在左边;玩家第一次拖地图时原版 checkBounding 一夹,整个画面猛跳一大截。4:3 只差 62 点,不动。
+/// 挂在 initIconParent 上:两条载入路径(0x205dc、0x20a64)都是 resetPosAndZoom → setBkg → initIconParent。夹位置用原版自己的
+/// checkBounding;可活动范围查不到或比屏幕窄时不动。修改器的「视角归位」走同一处。
+///
+/// 黄金岛同样:-[HolidayVillageLayer init]@0x239218 把进岛位置写死成 (−540, −450),1664 宽的屏幕右边露出 44 点地图外的绿底,
+/// 拖一下才被夹回去。-[HolidayVillageLayer initVillageLayer]@0x23ce28 里 setAreas 在前、initIconParent 在最后,挂同一处。
+pub fn village_view_clamp(env: &mut Environment, layer: id) {
+    let off = ui43_offset_x(env);
+    if layer == nil || off < 1.0 {
+        return;
+    }
+    let s_area = env.objc.register_host_selector("curVisibleArea".to_string(), &mut env.mem);
+    let s_scale = env.objc.register_host_selector("scale".to_string(), &mut env.mem);
+    let s_check = env.objc.register_host_selector("checkBounding".to_string(), &mut env.mem);
+    let area: CGRect = msg_send(env, (layer, s_area));
+    let scale: f32 = msg_send(env, (layer, s_scale));
+    if area.size.width * scale + 0.5 < UI43_W + 2.0 * off || area.size.height * scale + 0.5 < 768.0 {
+        return;
+    }
+    let _: () = msg_send(env, (layer, s_check));
+}
+
+/// [2026-12-24 第二十轮] 宽屏:拍照界面的相机按钮(快门)放回右上角木牌上。-[CameraLayer init]@0xaa2a8 把木牌贴着 winSize
+/// 右上角摆,按钮的 x 却写死成 885+半宽(0xaa6d4,按 1024 宽算),宽屏下木牌空着、按钮落在画面中间。写绝对值,重复进场无害。
+fn camera_button_align(env: &mut Environment) {
+    let layer: id = Ptr::from_bits(env.cpu.regs()[0]);
+    let off = ui43_offset_x(env);
+    if layer == nil || off < 1.0 {
+        return;
+    }
+    let Some(slot) = env.objc.object_lookup_ivar(&env.mem, layer, &"item1".to_string()) else {
+        return;
+    };
+    let button: id = env.mem.read(slot.cast());
+    if button == nil {
+        return;
+    }
+    let saved = [
+        env.cpu.regs()[0],
+        env.cpu.regs()[1],
+        env.cpu.regs()[2],
+        env.cpu.regs()[3],
+    ];
+    let s = ui43_sels(env);
+    let cs: CGSize = msg_send(env, (button, s.cs));
+    let pos_sel = env.objc.register_host_selector("position".to_string(), &mut env.mem);
+    let set_pos = env.objc.register_host_selector("setPosition:".to_string(), &mut env.mem);
+    let pos: CGPoint = msg_send(env, (button, pos_sel));
+    let x = 885.0 + cs.width / 2.0 + 2.0 * off;
+    let _: () = msg_send(env, (button, set_pos, CGPoint { x, y: pos.y }));
+    for (i, v) in saved.iter().enumerate() {
+        env.cpu.regs_mut()[i] = *v;
+    }
+}
+
+/// [2026-12-24 第二十轮] 拍完照的分享页(SharedInterfaceLayer,布局表 share-iPad.plist):左右两根垂下来的藤蔓 share_1.png
+/// 贴着 4:3 屏幕的两个上角(x=180 / 847,图宽 361),图的外侧本来就是切齐的。整层居中以后它们停在画面中间,露出两道竖直的切口。
+/// 挪回真实屏幕的左右上角。每次进场都写绝对坐标,反复进出、折叠屏换比例都不会越挪越远。
+fn shared_vines_align(env: &mut Environment) {
+    let layer: id = Ptr::from_bits(env.cpu.regs()[0]);
+    if layer == nil {
+        return;
+    }
+    let off = ui43_offset_x(env);
+    let saved = [
+        env.cpu.regs()[0],
+        env.cpu.regs()[1],
+        env.cpu.regs()[2],
+        env.cpu.regs()[3],
+    ];
+    let s = ui43_sels(env);
+    let mut host_sel = |name: &str| env.objc.register_host_selector(name.to_string(), &mut env.mem);
+    let (children_sel, count, at) = (host_sel("children"), host_sel("count"), host_sel("objectAtIndex:"));
+    let (pos_sel, set_pos) = (host_sel("position"), host_sel("setPosition:"));
+    let children: id = msg_send(env, (layer, children_sel));
+    let n: u32 = if children == nil { 0 } else { msg_send(env, (children, count)) };
+    for i in 0..n {
+        let child: id = msg_send(env, (children, at, i));
+        if child == nil || !ui43_is_kind(env, child, "CCSprite") {
+            continue;
+        }
+        let cs: CGSize = msg_send(env, (child, s.cs));
+        if (cs.width - 361.0).abs() > 1.5 || (cs.height - 369.0).abs() > 1.5 {
+            continue;
+        }
+        let pos: CGPoint = msg_send(env, (child, pos_sel));
+        let x = if pos.x < UI43_W / 2.0 { 180.0 - off } else { 847.0 + off };
+        if (pos.x - x).abs() > 0.5 {
+            let _: () = msg_send(env, (child, set_pos, CGPoint { x, y: pos.y }));
+        }
+    }
+    for (i, v) in saved.iter().enumerate() {
+        env.cpu.regs_mut()[i] = *v;
+    }
+}
+
+/// [2026-10-24 iPhone Duo] 标题页右下角那组按钮(设置/帮助/更多游戏/切换账号/弹出钮)在较窄的宽屏上挤到画面中间。
+/// -[MainMenuScene init]@0xb2dc0 把整屏底图(tag 12281,宽屏下 fs 层换成 1846×768 的 logoiPad_wide.png)放在 winSize 中心、
+/// 锚点 0.5,按钮菜单 CCMenu(tag 12282)position=(0,0) 挂在【底图】下;按钮位置由 popoutMenuPosition@0xb3dec 等按
+/// winSize.宽 − 按钮宽/2 算(MainMenuScene 在 KEEP_REAL_WIDTH 名单,winSize 是真实宽 W),即假定底图局部原点就是屏幕左边。
+/// 原版底图 1024 宽、屏幕也 1024 宽,两者重合;换成 1846 宽的宽版底图后局部原点落在屏幕 W/2 − 923,按钮整体左移 923 − W/2:
+/// W=1670 时左移 88 不明显,iPhone Duo 外屏 W=1117 左移 364、11 英寸 iPad W≈1105 左移 370,按钮压住「点击进入游戏」。
+/// 修法:进场时把这个菜单的 x 设成 923 − 底图.x(底图 x = W/2),菜单原点回到屏幕左边;弹出/收起动画都在菜单局部坐标里算,
+/// 点击判定走 CCMenu 的真实变换,一并跟着对。只认 1846 宽、锚点 0.5、缩放 1 的底图,其余情况不动。
+fn main_menu_wide_align(env: &mut Environment) {
+    let scene: id = Ptr::from_bits(env.cpu.regs()[0]);
+    if scene == nil {
+        return;
+    }
+    let saved = [
+        env.cpu.regs()[0],
+        env.cpu.regs()[1],
+        env.cpu.regs()[2],
+        env.cpu.regs()[3],
+    ];
+    let s = ui43_sels(env);
+    let get_child = env.objc.register_host_selector("getChildByTag:".to_string(), &mut env.mem);
+    let bg: id = msg_send(env, (scene, get_child, 12281i32));
+    if bg != nil && ui43_is_kind(env, bg, "CCSprite") {
+        let cs: CGSize = msg_send(env, (bg, s.cs));
+        let sx: f32 = msg_send(env, (bg, s.sx));
+        let ap: CGPoint = msg_send(env, (bg, s.ap));
+        if (cs.width - WIDE_BG_W).abs() < 0.5 && (sx - 1.0).abs() < 1e-3 && (ap.x - 0.5).abs() < 1e-3 {
+            let menu: id = msg_send(env, (bg, get_child, 12282i32));
+            if menu != nil {
+                let pos_sel = env.objc.register_host_selector("position".to_string(), &mut env.mem);
+                let set_pos = env.objc.register_host_selector("setPosition:".to_string(), &mut env.mem);
+                let bg_pos: CGPoint = msg_send(env, (bg, pos_sel));
+                let menu_pos: CGPoint = msg_send(env, (menu, pos_sel));
+                let nx = WIDE_BG_W / 2.0 - bg_pos.x;
+                if (menu_pos.x - nx).abs() > 0.5 {
+                    let _: () = msg_send(env, (menu, set_pos, CGPoint { x: nx, y: menu_pos.y }));
+                    let (old_x, bg_x) = (menu_pos.x, bg_pos.x);
+                    log!("[宽屏底图] 标题页按钮菜单原点对齐屏幕左边:x {} → {}(底图中心 {})", old_x, nx, bg_x);
+                }
+            }
+        }
     }
     for (i, v) in saved.iter().enumerate() {
         env.cpu.regs_mut()[i] = *v;
@@ -8931,7 +9713,7 @@ fn ui43_on_add_child(env: &mut Environment) {
         return;
     }
     let off = ui43_offset_x(env);
-    if off < 1.0 {
+    if off < 1.0 || ui43_is_kind(env, recv, "AchieveSystemLayer") {
         return;
     }
     let real_w = UI43_W + off * 2.0;
@@ -8948,18 +9730,41 @@ fn ui43_on_add_child(env: &mut Environment) {
     }
 }
 
-/// [2026-09-16] 宽屏宽版底图按设计锚点对齐。fs 层在宽屏下把 1024×768 整屏底图换成 X_wide.png(1792×768),
-/// 宽图是**原画居中、左右各外扩 384** 生成的。游戏按 1024 宽设计摆放:锚点居中的(钓鱼 fishbg)换图后原画
+/// [2026-09-16] 宽屏宽版底图按设计锚点对齐。fs 层在宽屏下把 1024×768 整屏底图换成 X_wide.png(1846×768),
+/// 宽图是**原画居中、左右各外扩 411** 生成的。游戏按 1024 宽设计摆放:锚点居中的(钓鱼 fishbg)换图后原画
 /// 仍对准设计坐标;锚点贴左的(-[MinerGame setBg]@0x1380d8、-[Plow setBg]@0x15359c 都是
-/// setAnchorPoint:(0,0) + setPosition:(0,0),再加到 fakeParent 容器上)换图后原画整体偏右 384,矿石/木桩
+/// setAnchorPoint:(0,0) + setPosition:(0,0),再加到 fakeParent 容器上)换图后原画整体偏右 411,矿石/木桩
 /// 与底图错位;叠加 UI43 根层右移后左侧还露出下面的村庄。
 /// 修法:加进节点树时(addChild:z:tag: 是 cocos2d 所有 addChild 变体的汇合点)把锚点 x 从设计锚点 a
-/// 映射成 (a·1024 + 384)/1792,原画左边缘就回到按 1024 宽设计时的位置。只认 contentSize 恰为 1792×768、
+/// 映射成 (a·1024 + 411)/1846,原画左边缘就回到按 1024 宽设计时的位置。只认 contentSize 恰为 1846×768、
 /// scaleX=1、锚点 x 恰为 0 或 1 的 CCSprite:映射后的锚点不再是 0/1,重复触发(子类 addChild 转发 super、
-/// 同一精灵再次加入)天然幂等;锚点 0.5 映射后仍是 0.5,不用处理。4:3 下 is_widescreen() 为假,不进这里。
+/// 同一精灵再次加入)天然幂等;锚点 0.5 映射后仍是 0.5,不用处理。4:3 下只有“左左右右”进这里:它的底图打在图集里,
+/// 不经 fs 层换图,任何比例的屏幕都是宽版。
 fn wide_bg_align_on_add_child(env: &mut Environment) {
     let child: id = Ptr::from_bits(env.cpu.regs()[2]);
-    if child == nil || !ui43_is_kind(env, child, "CCSprite") {
+    if child == nil {
+        return;
+    }
+    // 主村每帧连续挂入大量同类精灵。类及父类关系固定，只比较本次读到的
+    // isa，不记子节点地址、尺寸或锚点，避免对象复用、换图时沿用旧状态。
+    let class = crate::objc::ObjC::read_isa(child, &env.mem);
+    let sprite = match env.objc.ui43_last_sprite_class {
+        Some((last, result)) if last == class => result,
+        _ => {
+            let result = ui43_is_kind(env, child, "CCSprite");
+            env.objc.ui43_last_sprite_class = Some((class, result));
+            result
+        }
+    };
+    if !sprite {
+        return;
+    }
+    // 5.5.0 的 CCSprite 及子类沿用 CCNode 的 contentSize (0x2d478c)，
+    // 它直接从偏移槽 0xb06ec0 指向的字段读宽高。普通精灵每帧反复加入，
+    // 先排除宽度不符的，省掉跨模拟器发消息。读不到或可能是底图仍照原路径核验。
+    if peek_ivar(env, child.to_bits(), 0xb06ec0)
+        .is_some_and(|bits| (f32::from_bits(bits) - WIDE_BG_W).abs() >= 0.5)
+    {
         return;
     }
     let saved = [
@@ -8979,7 +9784,7 @@ fn wide_bg_align_on_add_child(env: &mut Environment) {
             static N: AtomicU32 = AtomicU32::new(0);
             if N.fetch_add(1, O) < 20 {
                 let (ax, ay) = (ap.x, ap.y);
-                log!("[宽屏底图] 1792×768 宽版底图锚点 ({},{}) → ({},{}),原画对齐 1024 设计坐标", ax, ay, nx, ay);
+                log!("[宽屏底图] 1846×768 宽版底图锚点 ({},{}) → ({},{}),原画对齐 1024 设计坐标", ax, ay, nx, ay);
             }
         }
     }
@@ -8988,13 +9793,56 @@ fn wide_bg_align_on_add_child(env: &mut Environment) {
     }
 }
 
+/// cocos2d 的默认像素格式:+[CCTexture2D setDefaultAlphaPixelFormat:]@0x2e7c94 写的全局量。1 = RGBA8888,7 = RGBA4444。
+const DEFAULT_ALPHA_FORMAT: u32 = 0xb3bce0;
+/// 正在按全彩载入宽版底图时,原来的默认像素格式;u32::MAX = 没有在载入。
+static WIDE_BG_OLD_FORMAT: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// [2026-12-24 第二十轮] 宽版整屏底图按 RGBA8888 载入。游戏默认格式是 RGBA4444,每通道只有 16 级:原画是平涂,压了看不出;
+/// 两侧外扩的部分有细微明暗,压完变成一块块斑,接缝两边还会各自取整、差出一级。-[CCTexture2D initWithImage:resolutionType:]
+/// @0x2e6e28 在 0x2e6f40 读默认格式,最后发 initWithData:pixelFormat:…(0x2e71cc):进门换成全彩,走到那一步就改回去。
+/// 万一中途退出(图比最大纹理还大),下一张图进门时先改回去。只认宽版底图的两种尺寸。
+fn wide_bg_full_color(env: &mut Environment, sel: &str) {
+    let format: MutPtr<u32> = Ptr::from_bits(DEFAULT_ALPHA_FORMAT);
+    let old = WIDE_BG_OLD_FORMAT.swap(u32::MAX, O);
+    if old != u32::MAX {
+        env.mem.write(format, old);
+    }
+    let image: id = Ptr::from_bits(env.cpu.regs()[2]);
+    if sel != "initWithImage:resolutionType:" || image == nil {
+        return;
+    }
+    let r = env.cpu.regs();
+    let saved = [r[0], r[1], r[2], r[3]];
+    let cg_sel = env.objc.register_host_selector("CGImage".to_string(), &mut env.mem);
+    let cg: id = msg_send(env, (image, cg_sel));
+    env.cpu.regs_mut()[0..4].copy_from_slice(&saved);
+    if cg == nil {
+        return;
+    }
+    let size = crate::frameworks::core_graphics::cg_image::borrow_image(&env.objc, cg).dimensions();
+    if matches!(size, (1846, 768) | (1536, 640)) {
+        WIDE_BG_OLD_FORMAT.store(env.mem.read(format), O);
+        env.mem.write(format, 1);
+    }
+}
+
 /// [MoleWorld 宽屏适配·居中偏移 v2 · UIKit 子视图] `addSubview:` 拦截(r0=父 view, r2=子 view)。
 /// 见 [UI43_VIEWS]:挂到 EAGLView 上、且 frame 完全落在 1024 设计区内的子视图 → x += off 并登记。
 /// 按真实 winSize 布局的全屏视图(HUD/整屏网页)不落在设计区里,天然不动。
+/// [2026-10-11 触摸 P0] 不右移的 addSubview: 调用点(返回地址,去掉 Thumb 位)。这些视图由 KEEP_REAL_WIDTH 类按真实屏宽摆放,
+/// 本来就对:-[InviteFriendsLayer init]@0x188b28 在 0x1897a0~0x18980c 把米米号输入框放在 x = winSize.宽 − 300、宽 220,
+/// 0x189c24 addSubview:。dd7e51e 把 InviteFriendsLayer 改成真实宽度后,逻辑宽 1026~1105 的屏(11 英寸 iPad、7:5 安卓平板)上
+/// x+w 恰好 ≤ 1025,下面的几何判定把它当成按 1024 设计坐标摆的视图又右移一次:输入框与底框错位、盖住放大镜按钮左侧。
+const UI43_SUBVIEW_KEEP_LRS: [u32; 1] = [0x189c28];
+
 fn ui43_on_add_subview(env: &mut Environment) {
     let recv: id = Ptr::from_bits(env.cpu.regs()[0]);
     let child: id = Ptr::from_bits(env.cpu.regs()[2]);
     if child == nil || recv == nil || ui43_view_contains(child.to_bits()) {
+        return;
+    }
+    if UI43_SUBVIEW_KEEP_LRS.contains(&(env.cpu.regs()[14] & !1u32)) {
         return;
     }
     let off = ui43_offset_x(env);
@@ -9038,56 +9886,70 @@ fn ui43_point_arg(env: &Environment, regs: &[u32; 16]) -> CGPoint {
     CGPoint { x: f32::from_bits(regs[3]), y }
 }
 
-/// [MoleWorld 宽屏适配·热路径] 虚拟世界换算用到的全部选择子的 SEL 指针(只解析一次,零分配)。
-#[derive(Clone, Copy)]
-struct Ui43FastSels {
-    pos: u32,
-    set_pos: u32,
-    dealloc: u32,
-    frame: u32,
-    set_frame: u32,
-    loc_in_view: u32,
-    prev_loc_in_view: u32,
-    to_world: u32,
-    to_world_ar: u32,
-    to_node: u32,
-    to_node_ar: u32,
-    to_ui: u32,
-}
-fn ui43_fast_sels(env: &mut Environment) -> Ui43FastSels {
-    thread_local! {
-        static SELS: std::cell::OnceCell<Ui43FastSels> = const { std::cell::OnceCell::new() };
-    }
-    SELS.with(|c| {
-        *c.get_or_init(|| {
-            let mut r = |n: &str| {
-                env.objc
-                    .register_host_selector(n.to_string(), &mut env.mem)
-                    .to_bits()
-            };
-            Ui43FastSels {
-                pos: r("position"),
-                set_pos: r("setPosition:"),
-                dealloc: r("dealloc"),
-                frame: r("frame"),
-                set_frame: r("setFrame:"),
-                loc_in_view: r("locationInView:"),
-                prev_loc_in_view: r("previousLocationInView:"),
-                to_world: r("convertToWorldSpace:"),
-                to_world_ar: r("convertToWorldSpaceAR:"),
-                to_node: r("convertToNodeSpace:"),
-                to_node_ar: r("convertToNodeSpaceAR:"),
-                to_ui: r("convertToUI:"),
+// 生成派发缓存的筛选条件和实际换算使用的选择子表。两者共用一份名单，
+// 包含对象释放、钓鱼与左左右右的特殊调用，不能根据当前是否已登记根层来缓存。
+macro_rules! ui43_selectors {
+    ($($field:ident => $name:literal),+ $(,)?) => {
+        #[derive(Clone, Copy)]
+        struct Ui43FastSels {
+            $($field: u32,)+
+        }
+
+        pub(crate) fn ui43_may_intercept(name: &str) -> bool {
+            matches!(name, $($name)|+)
+        }
+
+        fn ui43_fast_sels(env: &mut Environment) -> Ui43FastSels {
+            thread_local! {
+                static SELS: std::cell::OnceCell<Ui43FastSels> = const { std::cell::OnceCell::new() };
             }
-        })
-    })
+            SELS.with(|c| *c.get_or_init(|| Ui43FastSels {
+                $($field: env.objc.register_host_selector($name.to_string(), &mut env.mem).to_bits(),)+
+            }))
+        }
+    };
+}
+
+ui43_selectors! {
+    pos => "position",
+    set_pos => "setPosition:",
+    dealloc => "dealloc",
+    frame => "frame",
+    set_frame => "setFrame:",
+    loc_in_view => "locationInView:",
+    prev_loc_in_view => "previousLocationInView:",
+    to_world => "convertToWorldSpace:",
+    to_world_ar => "convertToWorldSpaceAR:",
+    to_node => "convertToNodeSpace:",
+    to_node_ar => "convertToNodeSpaceAR:",
+    to_ui => "convertToUI:",
+    move_to => "actionWithDuration:position:",
+}
+
+#[test]
+fn ui43_selector_filter() {
+    for name in [
+        "position", "setPosition:", "dealloc", "frame", "setFrame:",
+        "locationInView:", "previousLocationInView:", "convertToWorldSpace:",
+        "convertToWorldSpaceAR:", "convertToNodeSpace:", "convertToNodeSpaceAR:",
+        "convertToUI:", "actionWithDuration:position:",
+    ] {
+        assert!(ui43_may_intercept(name), "{}", name);
+    }
+    for name in ["draw", "visit", "release", "setPosition", "position:"] {
+        assert!(!ui43_may_intercept(name), "{}", name);
+    }
 }
 
 /// [MoleWorld 宽屏适配·热路径] 虚拟世界换算的 SEL 指针快判定,在 [intercept_wants] 粗筛(取类名/选择子串)之前调用。
 /// 没有任何登记对象时只付一次原子读;命中选择子之后才去读寄存器。`from_host` 见 [UI43_ROOTS] 注释。
 /// 返回 true = 消息已在宿主侧完成(不再派发)。
 pub fn intercept_fast(env: &mut Environment, sel: SEL, from_host: bool) -> bool {
-    if UI43_ROOTS_LEN.load(O) == 0 && UI43_VIEWS_LEN.load(O) == 0 {
+    // 钓鱼、左左右右在 init 里就摆好了东西,那时根层还没登记,所以按返回地址另外放行。
+    let lr = env.cpu.regs()[14] & !1u32;
+    let fishing = fishing_edge_site(lr);
+    let washroom = washroom_edge_site(lr);
+    if !fishing && !washroom && UI43_ROOT_BITS.load(O) == 0 && UI43_VIEWS_LEN.load(O) == 0 {
         return false;
     }
     let s = ui43_fast_sels(env);
@@ -9110,6 +9972,13 @@ pub fn intercept_fast(env: &mut Environment, sel: SEL, from_host: bool) -> bool 
     // 宿主发起 / 本模块正在转发:一律看真实坐标。
     if from_host || ui43_inner_active(env) {
         return false;
+    }
+    if fishing && (sb == s.set_pos || sb == s.move_to) {
+        fishing_edge_fix(env, sb == s.move_to);
+        return false;
+    }
+    if washroom {
+        return washroom_edge_fix(env, sel, sb, &s);
     }
     let kind = if sb == s.pos {
         1
@@ -9196,10 +10065,45 @@ pub fn intercept_fast(env: &mut Environment, sel: SEL, from_host: bool) -> bool 
         }
         // 坐标换算:只在【白名单代码在问】且确实有根层被右移过时才动
         _ => {
-            if UI43_ROOTS_LEN.load(O) == 0 || !ui43_lr_in_wl(env.cpu.regs()[14] & !1u32) {
+            if UI43_ROOT_BITS.load(O) == 0 {
                 return false;
             }
             let recv: id = Ptr::from_bits(regs[1]);
+            let lr = regs[14] & !1u32;
+            if !ui43_lr_in_wl(lr) {
+                // [2026-10-08 第十二轮] 滚动表格的两处命中判定(见 [UI43_SCROLL_HIT_LRS]):表格挂在已右移根层下才换算。
+                if kind != 6 || !UI43_SCROLL_HIT_LRS.contains(&lr) {
+                    return false;
+                }
+                let p = ui43_point_arg(env, &regs);
+                let s = ui43_sels(env);
+                if !ui43_has_shifted_ancestor(env, recv, &s) {
+                    // 查祖先发的宿主消息会改写 r0–r3,放行真方法前恢复入参。
+                    env.cpu.regs_mut()[0..4].copy_from_slice(&regs[0..4]);
+                    return false;
+                }
+                let mut q: CGPoint = ui43_inner(env, |env| msg_send(env, (recv, sel, p)));
+                q.x -= off;
+                // [2026-12-13 第十九轮补查 R19X-STORE-1] 按下判定(0x8fb60):设计 x 落在 [0,1024) 之外的点在原版 iPad 上是屏幕外、
+                // 根本按不到,这里让它不命中。建造商店商品表格的判定框比面板宽,原版多出来的那截被屏幕右边截掉;宽屏下露出来,
+                // 画的是空白底板,搭在上面的手指却占住表格(CCScrollView 一次只认一根手指),另一指点商品、拖列表都没反应。
+                let qx0 = q.x;
+                if lr == 0x8fb60 && !(qx0 >= 0.0 && qx0 < UI43_W) {
+                    // 0x8fb7e 只用此点判定是否接收按下。随后 0x8fba0 重新取触点，
+                    // 原版仍按真实位置选格，滑动距离也不变。
+                    q.x = if level_table_hit(env, recv, &s, q) {
+                        qx0.clamp(0.0, UI43_W - 1.0)
+                    } else {
+                        -1.0e6
+                    };
+                }
+                env.mem.write(MutPtr::<CGPoint>::from_bits(regs[0]), q);
+                if ui43_debug() {
+                    let (qx, qy) = (q.x, q.y);
+                    log!("[UI43] 滚动表格命中 lr={:#x} 世界点 → 设计 ({:.0},{:.0})", lr, qx, qy);
+                }
+                return true;
+            }
             let out: CGPoint = match kind {
                 5 => {
                     let view: id = Ptr::from_bits(regs[3]);
@@ -9214,6 +10118,15 @@ pub fn intercept_fast(env: &mut Environment, sel: SEL, from_host: bool) -> bool 
                     let p = ui43_point_arg(env, &regs);
                     let mut q: CGPoint = ui43_inner(env, |env| msg_send(env, (recv, sel, p)));
                     q.x -= off;
+                    // [2026-11-07 第十九轮 R19-C-1] 建造商店分类页/商品页「吞触摸带」的世界点夹进设计宽:
+                    // -[NewStyleStoreMenuView ccTouchBegan:withEvent:]@0x3b76b4、-[NewStyleStoreItemsView ccTouchBegan:withEvent:]@0x3bda3c
+                    // 拿 CGRectContainsPoint({0,0,winSize.w,582}, 世界点)(0x3b77aa/0x3bda32)决定吞不吞,原版 iPad 上这条带就是整屏
+                    // 下部,底栏按钮都在带内、商店开着时点不到。宽屏下 winSize 与世界点都被虚拟化,带只覆盖真实 [off, off+1024],
+                    // 两侧条带被拉伸的商店底板盖着、看着仍是商店,点进去却先到 HUD 的 CCMenu,点中被盖住的免费贝壳、好友等按钮。
+                    // 这两处世界点只用于紧接着的这次判定,夹紧没有其它副作用。
+                    if lr == 0x3b778c || lr == 0x3bdb14 {
+                        q.x = q.x.clamp(0.0, UI43_W - 1.0);
+                    }
                     q
                 }
                 _ => {
@@ -9236,20 +10149,22 @@ pub fn intercept_fast(env: &mut Environment, sel: SEL, from_host: bool) -> bool 
         }
     }
 }
-/// [MoleWorld 宽屏适配·UI 4:3 虚拟化] MOLE_UI43=1 是否开启(winSize 返回 1024x768)。仅解析一次。
+/// [MoleWorld 宽屏适配·UI 4:3 虚拟化] MOLE_UI43=1 是否开启(winSize 返回 1024x768)。环境变量只解析一次。
 fn ui43_mode() -> bool {
-    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     // [同步 iOS 2026-09-16] 移植自 iOS 分支 c9ad2b6:桌面靠启动器 export MOLE_UI43=1;iOS 没有环境变量,
     // 宽屏(--fill-screen 算出的逻辑屏比 4:3 宽)时自动开。MOLE_UI43=0/1 仍可覆盖。
     // [2026-10-05 v0.0.8] 安卓同 iOS:入口已带 --fill-screen,也没有环境变量,宽屏时自动开(否则 UI 弹框贴左)。桌面默认值不变。
-    *S.get_or_init(|| {
-        std::env::var("MOLE_UI43")
-            .map(|v| v != "0")
-            .unwrap_or_else(|_| {
-                cfg!(any(target_os = "ios", target_os = "android"))
-                    && crate::window::is_widescreen()
-            })
-    })
+    match *FORCED.get_or_init(|| std::env::var("MOLE_UI43").ok().map(|v| v != "0")) {
+        Some(forced) => forced,
+        // [2026-12-24 第二十轮] 是否宽屏不缓存:手机、平板的逻辑屏在游戏读屏幕尺寸之前还会按画布重算(先竖后横、信箱窗口、
+        // 分屏里启动),而本函数从第一条消息起就被粗筛调用;以前那时算一次就定死,之后逻辑屏变宽,弹框会整局贴左。
+        None => {
+            (cfg!(any(target_os = "ios", target_os = "android"))
+                || crate::window::test_canvas_active())
+                && crate::window::is_widescreen()
+        }
+    }
 }
 
 /// [扫描修 2026-09-15] F9-4/F9-8 取游戏本地化文案:[[NSBundle mainBundle] localizedStringForKey:key value:@"" table:nil]
@@ -9304,6 +10219,56 @@ fn show_game_message_box(
     let type_and_vipgold: u64 = box_type as u64; // 低 32 位 = type,高 32 位 = vipgold(0)
     let _: () = msg_send(env, (mb, show_s, target, callback, nil, message, type_and_vipgold));
     true
+}
+
+/// 淘米通行证组件的超时提示(TMALocalizable.strings 的 REQUEST_TIME_OUT,感叹号是半角)。
+const TMA_REQUEST_TIME_OUT: &str = "请求超时，请稍后重试!";
+
+/// [2026-10-05 官网账号中心] 原版账号菜单里交给官网办的按钮 → (标题, 提示)。
+fn account_menu_web_hint(sel: &str) -> Option<(&'static str, &'static str)> {
+    match sel {
+        "passwordModButtonSelected" => Some((
+            "修改密码",
+            "游戏里不能改密码了,请到官网 moleworld.net/account 的「修改密码」里改。新密码是 6~15 位英文字母或数字,官网、2016 联机版和摩尔庄园HD 同时生效。",
+        )),
+        "passwordForgotButtonSelected" | "passwordRetrieveButtonSelected" => Some((
+            "找回密码",
+            "请到官网 moleworld.net/account 的「找回密码」,填你的米米号(就是 QQ 号),到这个 QQ 的邮箱里点链接重置密码。",
+        )),
+        "applyIDButtonSelected" => Some((
+            "申请米米号",
+            "请到官网 moleworld.net/account 注册:填 QQ 号和注册口令(看 QQ 群公告)。米米号就是你的 QQ 号,密码注册后在网页上显示。",
+        )),
+        _ => None,
+    }
+}
+
+/// 弹一个只有「知道了」的系统提示框(UIAlertView;touchHLE 的实现排队挂在 keyWindow 最上层,原版账号菜单之上也看得见)。
+fn show_system_alert(env: &mut Environment, title: &'static str, text: &'static str) {
+    let cls = env.objc.get_known_class("UIAlertView", &mut env.mem);
+    if cls == nil {
+        return;
+    }
+    // 不能用 initWithTitle:message:delegate:cancelButtonTitle:otherButtonTitles:——它带可变参数,
+    // touchHLE 不支持宿主调宿主的可变参数消息(methods.rs 直接 panic)。改成 init 后逐项设置。
+    let alloc = island_sel(env, "alloc");
+    let init = island_sel(env, "init");
+    let set_title = island_sel(env, "setTitle:");
+    let set_message = island_sel(env, "setMessage:");
+    let add_button = island_sel(env, "addButtonWithTitle:");
+    let set_cancel = island_sel(env, "setCancelButtonIndex:");
+    let show = island_sel(env, "show");
+    let t = crate::frameworks::foundation::ns_string::get_static_str(env, title);
+    let m = crate::frameworks::foundation::ns_string::get_static_str(env, text);
+    let ok = crate::frameworks::foundation::ns_string::get_static_str(env, "知道了");
+    let a: id = msg_send(env, (cls, alloc));
+    let a: id = msg_send(env, (a, init));
+    let _: () = msg_send(env, (a, set_title, t));
+    let _: () = msg_send(env, (a, set_message, m));
+    let idx: i32 = msg_send(env, (a, add_button, ok));
+    let _: () = msg_send(env, (a, set_cancel, idx));
+    let _: () = msg_send(env, (a, show));
+    release(env, a);
 }
 
 /// [扫描修 2026-09-15] F11-1 照搬 -[MainMenuScene onButtonChangeIDSelected:]@0xb523c 开头的守卫:
@@ -9497,7 +10462,963 @@ fn island_lr_in(env: &Environment, table: &[u32]) -> bool {
     table.binary_search(&(env.cpu.regs()[14] | 1)).is_ok()
 }
 
+/// [2026-10-07 第十一轮 R11-P1-1] 安全地读客体内存里的一个 u32(避开空页与未对齐地址);只读,不发消息。
+fn peek_u32(env: &Environment, addr: u32) -> Option<u32> {
+    if addr < 0x1000 || addr & 3 != 0 {
+        return None;
+    }
+    Some(env.mem.read(ConstPtr::<u32>::from_bits(addr)))
+}
+
+/// [2026-10-07 第十一轮 R11-P1-1] 按游戏自己的 ivar 偏移槽读对象字段(touchHLE 运行时会修正偏移并写回槽)。
+fn peek_ivar(env: &Environment, obj: u32, slot: u32) -> Option<u32> {
+    let off = peek_u32(env, slot)?;
+    peek_u32(env, obj.checked_add(off)?)
+}
+
+/// [2026-10-07 第十一轮 R11-P1-1] 摆放中又来一次放置的诊断(零行为改动)。原版 -[Porter attachObjectWithHouseLevel:data:]
+/// @0x298bc 直接覆盖 objSprite 不摘旧精灵,旧的那件变成永久红色、选不中、不进存档、重开就消失的「孤儿」——与测试者 10-07
+/// 「占卜屋建筑卡在红区、摆放模式下移不动、强退后消失」的三条症状对得上。正常收尾(finishBuild 0x2c08a、cancelOperation)都会
+/// 清 objSprite,所以 attach 入口时 objSprite≠0 就是孤儿的准确信号。这里只读 guest 内存记一行日志:r7 帧链上 6 层返回地址
+/// (看出是哪条入口触发)、新旧物件 ID、Porter.state/editObj、EditMenuLayer 是否挂着与 isDivineGoods,供测试者回传
+/// touchHLE_log.txt 定位来源。不发宿主消息、不改寄存器,在帧栈上也安全;返回后原方法照常执行。
+fn porter_reattach_diag(env: &Environment) {
+    let porter = env.cpu.regs()[0];
+    let Some(sprite) = peek_ivar(env, porter, 0xb03284) else {
+        return;
+    };
+    if sprite == 0 {
+        return;
+    }
+    let new_data = env.cpu.regs()[3];
+    let new_id = peek_ivar(env, new_data, 0xb03c2c);
+    let old_data = peek_ivar(env, porter, 0xb0327c).unwrap_or(0);
+    let old_id = peek_ivar(env, old_data, 0xb03c2c);
+    let state = peek_ivar(env, porter, 0xb03290);
+    let edit_obj = peek_ivar(env, porter, 0xb03280);
+    let mut chain = vec![env.cpu.regs()[14]];
+    let mut fp = env.cpu.regs()[7];
+    for _ in 0..6 {
+        let (Some(next), Some(lr)) = (peek_u32(env, fp), peek_u32(env, fp.wrapping_add(4))) else {
+            break;
+        };
+        chain.push(lr);
+        if next <= fp {
+            break;
+        }
+        fp = next;
+    }
+    let chain: Vec<String> = chain.iter().map(|a| format!("{:#x}", a)).collect();
+    let eml = peek_u32(env, 0xb4097c).unwrap_or(0);
+    let eml_parent = peek_ivar(env, eml, 0xb06eec);
+    let divine = peek_u32(env, 0xb03420)
+        .and_then(|off| eml.checked_add(off))
+        .filter(|&a| eml != 0 && a >= 0x1000)
+        .map(|a| env.mem.read(ConstPtr::<u8>::from_bits(a)));
+    log!(
+        "[摆放诊断] 摆放中又来一次放置:旧精灵 {:#x} 将成为孤儿(红色、选不中、不进存档);旧物件 {:?} → 新物件 {:?};\
+         Porter.state={:?} editObj={:?};EditMenuLayer={:#x} 挂着={:?} isDivineGoods={:?};返回地址链 {}",
+        sprite,
+        old_id,
+        new_id,
+        state,
+        edit_obj,
+        eml,
+        eml_parent.map(|p| p != 0),
+        divine,
+        chain.join(" ← ")
+    );
+}
+
+/// [2026-10-28] 刚 attach 过一件物件,等运行循环受理点检查它是不是落在红色(放不下)的位置。
+static PORTER_FREE_SPOT_PENDING: AtomicBool = AtomicBool::new(false);
+
+pub fn porter_free_spot_pending() -> bool {
+    PORTER_FREE_SPOT_PENDING.load(O)
+}
+
+/// 往外找空位的最大圈数(以格为单位;第 r 圈 8r 个格)。12 圈约 600 次判定,只在放下那一刻跑一次。
+const PORTER_FREE_SPOT_MAX_RING: i32 = 12;
+/// [2026-10-29 R18-D-1] 判定通过、挪过去后重判仍是红色(底边未扩建)的最多试挪次数;每次挪都会带动视角。
+const PORTER_FREE_SPOT_MAX_MOVES: i32 = 4;
+
+/// [2026-12-24 第二十轮] 把手上的物件放到指定的格,镜头跟过去。镜头没缩放时就是原版 -[Porter moveToBaseTile:]@0x2fbb8。
+/// 镜头缩放过时原版对不上:它按没缩放的坐标挪镜头(0x2fd10~0x2fd50);放大超过 1 倍时干脆不认传进来的格,把物件改放到挪完之后的
+/// 屏幕中央(0x2fd84 → 0x2fe4a),逐格试放永远落在别处,镜头还会跳走。这时照它的步骤直接放到那一格,镜头按实际倍数对准,
+/// 确认按钮照 -[Porter touchEnd:]@0x30d8a 的写法跟过去。
+fn porter_put_on_tile(env: &mut Environment, porter: id, tile: id) {
+    let village = crate::mole_dev::main_village_layer(env);
+    let scale: f32 = if village == nil {
+        1.0
+    } else {
+        let s = island_sel(env, "scale");
+        msg_send(env, (village, s))
+    };
+    let offs = (
+        peek_u32(env, 0xb032a4), // baseTile
+        peek_u32(env, 0xb032a0), // lastBaseTile
+        peek_u32(env, 0xb03284), // objSprite
+        peek_u32(env, 0xb0327c), // objData
+    );
+    let (Some(base), Some(last), Some(sprite), Some(data)) = offs else {
+        return;
+    };
+    if (scale - 1.0).abs() < 0.001 {
+        let s = island_sel(env, "moveToBaseTile:");
+        let _: () = msg_send(env, (porter, s, tile));
+        return;
+    }
+    let field = |off: u32| MutPtr::<id>::from_bits(porter.to_bits() + off);
+    let old: id = env.mem.read(field(base).cast_const());
+    if old != nil {
+        let s = island_sel(env, "isDummy");
+        let dummy: bool = msg_send(env, (old, s));
+        if dummy {
+            release(env, old);
+        }
+    }
+    env.mem.write(field(base), tile);
+    let s = island_sel(env, "calcBasePoint");
+    let at: CGPoint = msg_send(env, (porter, s));
+    let sprite: id = env.mem.read(field(sprite).cast_const());
+    let data: id = env.mem.read(field(data).cast_const());
+    let s = island_sel(env, "setPosition:");
+    let _: () = msg_send(env, (sprite, s, at));
+    let s = island_sel(env, "objectId");
+    let object_id: u32 = msg_send(env, (data, s));
+    let s = island_sel(env, "adjustPositionInRect:objectId:");
+    let _: () = msg_send(env, (porter, s, sprite, object_id));
+    env.mem.write(field(last), tile);
+    let view = CGPoint {
+        x: UI43_W / 2.0 + ui43_offset_x(env) - at.x * scale,
+        y: UI43_H / 2.0 - at.y * scale,
+    };
+    let s = island_sel(env, "moveTo:");
+    let _: () = msg_send(env, (village, s, view));
+    let s = island_sel(env, "checkCanPut");
+    let _: bool = msg_send(env, (porter, s));
+    let menu_class = env.objc.get_known_class("EditMenuLayer", &mut env.mem);
+    let s = island_sel(env, "sharedInstance");
+    let menu: id = msg_send(env, (menu_class, s));
+    let s = island_sel(env, "update:");
+    let _: () = msg_send(env, (menu, s, sprite));
+}
+
+/// [2026-10-28] 占卜奖励 / 连续购买的物件不再压在别的物件上变红。
+/// 原版 -[Porter attachObjectWithHouseLevel:data:]@0x298bc 在 canMultiPut 时调 -[Porter checkCanPutNewPos:]@0x2968c,
+/// 只试上一件四周 8 个邻位(按物件尺寸偏移),都放不下就原样返回上一件的格,0x29eae moveToBaseTile: 把新物件压在上一件上,
+/// 必红;第一件(canMultiPut=0)放在屏幕中心,也常压在占卜屋或别的建筑上。高大的奖励图又只有 1×1 的底座可拖,
+/// 10-07 测试者反馈「卡在红区移不动、强退后消失」。
+/// 做法:attach 钩子只置标志;这里(运行循环受理点,栈上没有游戏方法体,可以发消息)若 Porter 手上有物件、刚放下没在拖
+/// (state==1)、而且是红的(canPut==0),就以 lastBaseTile(没有就用 baseTile)为中心,一圈一圈往外用原版
+/// calNewTile:offsetX:offsetY: 取格、checkCanPut: 判定,找到第一个放得下的格就照原版 moveToBaseTile: 挪过去(它会更新位置、
+/// 颜色并把视角移过去),并照 0x29e7e 的写法记进 lastBaseTile,下一件接着贴它放。桥、梯子、美人鱼这类带幻影的特殊物件不动。
+/// 找不到就保持原版行为(玩家仍可拖动或收回)。只改落点,不改任何判定与存档。
+/// [2026-10-29 R18-D-1] 原版 checkCanPut: 判区域/底边看的是物件当前位置,不是参数格:判定时临时换 baseTile 让区域按候选格算;
+/// 挪过去后再读 canPut,仍红(底边未扩建)就接着找,最多试挪 PORTER_FREE_SPOT_MAX_MOVES 次,都不行挪回原格。
+pub fn porter_free_spot_poll(env: &mut Environment) {
+    if !PORTER_FREE_SPOT_PENDING.swap(false, O) {
+        return;
+    }
+    // +[Porter instance]@0x28f40 的单例缓存;不存在就不调 +instance,免得凭空建一个。
+    let Some(porter) = peek_u32(env, 0xb40968).filter(|&p| p != 0) else {
+        return;
+    };
+    let sprite = peek_ivar(env, porter, 0xb03284).unwrap_or(0);
+    let state = peek_ivar(env, porter, 0xb03290).unwrap_or(0);
+    if sprite == 0 || state != 1 {
+        return;
+    }
+    let Some(can_put_off) = peek_u32(env, 0xb0328c) else {
+        return;
+    };
+    let can_put: u8 = env.mem.read(ConstPtr::<u8>::from_bits(porter + can_put_off));
+    if can_put != 0 {
+        return;
+    }
+    // 桥(+316 bridgePhantom)、美人鱼(+320 mermaidPhantom)有自己的可放判定,不动。
+    if peek_ivar(env, porter, 0xb032b0).unwrap_or(0) != 0 || peek_ivar(env, porter, 0xb032c0).unwrap_or(0) != 0 {
+        return;
+    }
+    let ladders = peek_ivar(env, porter, 0xb03298).unwrap_or(0);
+    if ladders != 0 {
+        let count_s = island_sel(env, "count");
+        let n: u32 = msg_send(env, (id::from_bits(ladders), count_s));
+        if n != 0 {
+            return;
+        }
+    }
+    let last = peek_ivar(env, porter, 0xb032a0).unwrap_or(0);
+    let origin = if last != 0 {
+        last
+    } else {
+        peek_ivar(env, porter, 0xb032a4).unwrap_or(0)
+    };
+    if origin == 0 {
+        return;
+    }
+    let Some(base_off) = peek_u32(env, 0xb032a4) else {
+        return;
+    };
+    let base_ptr = MutPtr::<u32>::from_bits(porter + base_off);
+    let (porter_id, origin_id) = (id::from_bits(porter), id::from_bits(origin));
+    let cal_s = island_sel(env, "calNewTile:offsetX:offsetY:");
+    let check_s = island_sel(env, "checkCanPut:");
+    // 圆心可能是地图外临时造的「虚拟格」(tileAtPos:needDummy:1):它只由 baseTile 持有,试挪一次就被放掉,后面还要拿它算
+    // 邻格、找不到空位时还要挪回去,所以先留住。
+    let dummy_s = island_sel(env, "isDummy");
+    let origin_is_dummy: bool = msg_send(env, (origin_id, dummy_s));
+    if origin_is_dummy {
+        retain(env, origin_id);
+    }
+    let mut moved = false;
+    let mut tries = 0;
+    let mut found: Option<(id, i32, i32)> = None;
+    'rings: for r in 1..=PORTER_FREE_SPOT_MAX_RING {
+        // 第 r 圈:格坐标 (a,b) 满足 max(|a|,|b|)==r;a 沿等距网格的一条轴、b 沿另一条。
+        // calNewTile 的偏移以半格为单位:沿 a 轴一格 = (+1,+1),沿 b 轴一格 = (+1,-1)(与 checkCanPutNewPos: 的邻位一致)。
+        for a in -r..=r {
+            for b in -r..=r {
+                if a.abs().max(b.abs()) != r {
+                    continue;
+                }
+                let (dx, dy) = (a + b, a - b);
+                let tile: id = msg_send(env, (porter_id, cal_s, origin_id, dx, dy));
+                if tile == nil {
+                    continue;
+                }
+                // [2026-10-29 R18-D-1] checkCanPut: 只有占格循环用参数格;区域判定 0x3017a [self isReachable] 读的是
+                // self.baseTile(0x294a6~0x294b6 regionOfTile: 再比 mapExtend)。判定期间临时把 baseTile 指针换成候选格
+                // (裸写、不经 retain 语义的 setter,判完原样写回),区域就按候选格算,不会把物件挪进未扩建地块。
+                let saved: u32 = env.mem.read(base_ptr.cast_const());
+                env.mem.write(base_ptr, tile.to_bits());
+                let ok: bool = msg_send(env, (porter_id, check_s, tile));
+                env.mem.write(base_ptr, saved);
+                if !ok {
+                    continue;
+                }
+                // 底边判定 0x3009c [self isBeyondMapBottom] 读当前四个顶点 points,判定时还没跟着换;挪过去后
+                // moveToBaseTile: 会按新格重判(0x30002/0x2fe28 checkCanPut),再读一次 canPut,仍红就接着找。
+                porter_put_on_tile(env, porter_id, tile);
+                moved = true;
+                let now: u8 = env.mem.read(ConstPtr::<u8>::from_bits(porter + can_put_off));
+                if now != 0 {
+                    found = Some((tile, a, b));
+                    break 'rings;
+                }
+                tries += 1;
+                if tries >= PORTER_FREE_SPOT_MAX_MOVES {
+                    break 'rings;
+                }
+            }
+        }
+    }
+    let Some((tile, a, b)) = found else {
+        if moved {
+            // 试挪过但都还是红的:挪回原来的格,保持原版落点(虚拟格留住的那一份交还给 baseTile)。
+            porter_put_on_tile(env, porter_id, origin_id);
+        } else if origin_is_dummy {
+            release(env, origin_id);
+        }
+        log!(
+            "[摆放] 放下的物件是红色,{} 圈内找不到空位(试挪 {} 次),保持原位",
+            PORTER_FREE_SPOT_MAX_RING,
+            tries
+        );
+        return;
+    };
+    if let Some(off) = peek_u32(env, 0xb032a0) {
+        env.mem.write(MutPtr::<u32>::from_bits(porter + off), tile.to_bits());
+    }
+    if origin_is_dummy {
+        release(env, origin_id);
+    }
+    log!("[摆放] 放下的物件是红色,已挪到最近的空位(偏移 {} 格,{} 格)", a, b);
+}
+
+/// [2026-10-08 第十二轮] 摆放时按住建筑图身也能拖:按下点。
+/// [2026-11-07 第十九轮 R19-D-3] 改为按手指记(摆放器指针, 手指, 触点):以前是全局单值,两指时第二根手指的按下点会覆盖
+/// 第一根的,第一根手指的单指移动就借用它做图身命中,建筑被甩到第一根手指下(捏合起手、拇指搭着时常见)。
+static PORTER_BODY_DOWN: std::sync::Mutex<Vec<(u32, crate::window::FingerId, CGPoint)>> =
+    std::sync::Mutex::new(Vec::new());
+/// [2026-11-07 第十九轮 R19-D-4] 正在用「抓取偏移」拖动的摆放器(putRef 可能在占地范围外),收尾时要复位到占地中心。
+static PORTER_GRAB: AtomicU32 = AtomicU32::new(0);
+
+/// [2026-10-08 第十二轮,用户拍板的交互放宽] 摆放中从建筑图身起拖也能拖动正在摆放的物件。
+/// 原版 -[Porter touchBegan:]@0x30a88 只在按下点落在占地菱形格(1×1 奖池物件只有 60×30 的底座)上时置 state=2;
+/// -[Porter touchMove:]@0x30c50 只在 state 为 2/3 时跟手;-[GameManager processTouch:withType:] 随后见 state≤1 就平移地图。
+/// 高大的占卜奖品/建筑图身占绝大部分面积,玩家按图身拖只会平移地图,10-07 反馈「卡在红区移不动」。
+/// 做法:三个前置钩子都只认 -[Porter processTouch:withType:]@0x30a74 这一个调用点(LR 0x30a79)。
+///   · touchBegan: 按手指记下按下点;
+///   · 本手势第一次 touchMove:(prevTouchType==0)时,若原版没起拖(state==1)、正在摆放(objSprite≠0)、这根手指自己的
+///     按下点落在 objSprite 的图上,就置 state=2 并把 putRef 设成「抓取偏移」(见下),然后放行原 touchMove:,由它 moveTo:
+///     跟手并置 state=3;GameManager 见 state>1 不再平移地图;
+///   · touchEnd: 见 [porter_touch_end]。
+/// 从占地格起拖、从图外起拖平移、单击瞬移/确认都与原版一样;✓/⇄/⊘ 是 CCMenu 先吞触摸不受影响。
+/// [2026-10-08 第十三轮] 黄金岛的摆放类 NewScenePorter 与 Porter 逐条同构(touchBegan:@0x2714f0、touchMove:@0x2716b8 只在
+/// state 2/3 跟手、setPutRefToCenter@0x270820、calcBaseTile@0x270874 同算法),只是成员偏移槽不同、分派调用点是
+/// processTouch:withType:@0x2714dc(LR 0x2714e1),一并覆盖:岛上买店后按店的图身也能拖。
+/// [2026-11-07 第十九轮 R19-D-4] 以前起拖时一律把 putRef 设成占地中心,而玩家几乎总是按在底座上方的图身中部,第一次移动时
+/// 建筑整体朝手指跳一截(多半往上),每从图身中部重拖一次就再窜一次。现在照原版 touchBegan: 的写法让「按下点所在的格」与
+/// 「当前底座格」保持原有相对位置:-[Porter calcBaseTile]@0x2f6f8 是 base.col = t.col + putRefY − putRefX、
+/// base.line = t.line + trunc((((t.col & 1) ^ 1) + putRefX + putRefY) / 2)(0x2f7b0–0x2f7cc),由按下点的格 t 与当前底座格
+/// 反解 putRef,第一次 moveTo: 时底座格不变,抓哪拖哪;解不出才退回占地中心。
+/// 触摸在运行循环的事件分派里处理,不在绘制帧内,可以发宿主消息;发完恢复 r0–r3。
+struct PorterSlots {
+    obj_sprite: u32,
+    size: u32,
+    put_ref_x: u32,
+    put_ref_y: u32,
+    state: u32,
+    prev_touch_type: u32,
+    base_tile: u32,
+}
+const PORTER_SLOTS: PorterSlots = PorterSlots {
+    obj_sprite: 0xb03284,
+    size: 0xb032a8,
+    put_ref_x: 0xb032b8,
+    put_ref_y: 0xb032bc,
+    state: 0xb03290,
+    prev_touch_type: 0xb03294,
+    base_tile: 0xb032a4,
+};
+const NEW_SCENE_PORTER_SLOTS: PorterSlots = PorterSlots {
+    obj_sprite: 0xb062b4,
+    size: 0xb062d8,
+    put_ref_x: 0xb062e4,
+    put_ref_y: 0xb062e8,
+    state: 0xb062c0,
+    prev_touch_type: 0xb062c4,
+    base_tile: 0xb062d4,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PorterTouch {
+    Began,
+    Moved,
+}
+
+fn porter_body_drag(env: &mut Environment, phase: PorterTouch, slots: &PorterSlots) {
+    let regs = *env.cpu.regs();
+    let porter = regs[0];
+    let p = CGPoint {
+        x: f32::from_bits(regs[2]),
+        y: f32::from_bits(regs[3]),
+    };
+    let finger = crate::frameworks::uikit::ui_touch::dispatch_single_finger();
+    if phase == PorterTouch::Began {
+        let Some(finger) = finger else {
+            return;
+        };
+        let mut down = PORTER_BODY_DOWN.lock().unwrap_or_else(|e| e.into_inner());
+        down.retain(|&(_, f, _)| f != finger);
+        down.push((porter, finger, p));
+        if down.len() > 8 {
+            down.remove(0);
+        }
+        return;
+    }
+    // 只用正在移动的这根手指自己的按下点(取出即删);参与过双指缩放的手指不做图身起拖。
+    let Some(finger) = finger else {
+        return;
+    };
+    let down_pt = {
+        let mut down = PORTER_BODY_DOWN.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(i) = down.iter().position(|&(q, f, _)| q == porter && f == finger) else {
+            return;
+        };
+        down.remove(i).2
+    };
+    if crate::frameworks::uikit::ui_touch::finger_pinched(env, finger)
+        || peek_ivar(env, porter, slots.state) != Some(1)
+        || peek_ivar(env, porter, slots.prev_touch_type) != Some(0)
+    {
+        return;
+    }
+    let sprite = peek_ivar(env, porter, slots.obj_sprite).unwrap_or(0);
+    if sprite == 0 {
+        return;
+    }
+    let spr: id = Ptr::from_bits(sprite);
+    let s_parent = env.objc.register_host_selector("parent".to_string(), &mut env.mem);
+    let s_to_node = env
+        .objc
+        .register_host_selector("convertToNodeSpace:".to_string(), &mut env.mem);
+    let s_bbox = env.objc.register_host_selector("boundingBox".to_string(), &mut env.mem);
+    let s_children = env.objc.register_host_selector("children".to_string(), &mut env.mem);
+    let s_count = env.objc.register_host_selector("count".to_string(), &mut env.mem);
+    let s_oai = env
+        .objc
+        .register_host_selector("objectAtIndex:".to_string(), &mut env.mem);
+    let inside = |p: CGPoint, r: CGRect| {
+        r.size.width > 0.0
+            && r.size.height > 0.0
+            && p.x >= r.origin.x
+            && p.x <= r.origin.x + r.size.width
+            && p.y >= r.origin.y
+            && p.y <= r.origin.y + r.size.height
+    };
+    let parent: id = msg_send(env, (spr, s_parent));
+    let mut hit = false;
+    if parent != nil {
+        let local: CGPoint = msg_send(env, (parent, s_to_node, down_pt));
+        let bb: CGRect = msg_send(env, (spr, s_bbox));
+        hit = inside(local, bb);
+        // 岛上建筑是 StableAnimation 的静态动画精灵(-[NewScenePorter attachObject:] 0x26be08 getStaticImageWithData:):
+        // 本身是空容器、contentSize 为 0,图在直接子节点里;用子节点自己的图框(在精灵坐标系里)再判一次。
+        if !hit {
+            let in_spr: CGPoint = msg_send(env, (spr, s_to_node, down_pt));
+            let children: id = msg_send(env, (spr, s_children));
+            if children != nil {
+                let n: crate::mem::GuestUSize = msg_send(env, (children, s_count));
+                for i in 0..n.min(16) {
+                    let ch: id = msg_send(env, (children, s_oai, i));
+                    if ch != nil {
+                        let cb: CGRect = msg_send(env, (ch, s_bbox));
+                        if inside(in_spr, cb) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !hit {
+        env.cpu.regs_mut()[0..4].copy_from_slice(&regs[0..4]);
+        return;
+    }
+    let (Some(state_off), Some(size_off), Some(rx_off), Some(ry_off)) = (
+        peek_u32(env, slots.state),
+        peek_u32(env, slots.size),
+        peek_u32(env, slots.put_ref_x),
+        peek_u32(env, slots.put_ref_y),
+    ) else {
+        env.cpu.regs_mut()[0..4].copy_from_slice(&regs[0..4]);
+        return;
+    };
+    let grab = porter_grab_put_ref(env, porter, down_pt, slots);
+    let (rx, ry) = match grab {
+        Some(r) => r,
+        None => {
+            let size: CGSize = env.mem.read(ConstPtr::<CGSize>::from_bits(porter + size_off));
+            ((size.width * 0.5) as i32, (size.height * 0.5) as i32)
+        }
+    };
+    env.mem.write(MutPtr::<i32>::from_bits(porter + rx_off), rx);
+    env.mem.write(MutPtr::<i32>::from_bits(porter + ry_off), ry);
+    env.mem.write(MutPtr::<i32>::from_bits(porter + state_off), 2);
+    PORTER_GRAB.store(if grab.is_some() { porter } else { 0 }, O);
+    env.cpu.regs_mut()[0..4].copy_from_slice(&regs[0..4]);
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, O) < 20 {
+        let (dx, dy) = (down_pt.x, down_pt.y);
+        if grab.is_some() {
+            log!(
+                "[摆放] 从图身起拖:按下点 ({:.0},{:.0}) 在摆放物件图上,改为拖动物件(保持抓取位置,putRef=({},{}))",
+                dx,
+                dy,
+                rx,
+                ry
+            );
+        } else {
+            log!("[摆放] 从图身起拖:按下点 ({:.0},{:.0}) 在摆放物件图上,改为拖动物件(占地中心对手指)", dx, dy);
+        }
+    }
+}
+
+/// [2026-11-07 第十九轮 R19-D-4] 由按下点所在的格 t 与当前底座格 b 反解 putRef,让 calcBaseTile(见 [porter_body_drag])
+/// 第一次就算回 b。按下点到格的换算照原版 -[Porter moveTo:]@0x2fe7c / -[NewScenePorter moveTo:]@0x270e38:
+/// [[Coord instance] screenToMap:点] → [[[WrapperManager sharedManager] runtimeMap] tileAtPos:needDummy:YES]。
+/// 设 D=b.col−t.col、E=b.line−t.line、c=(t.col&1)^1、S=putRefX+putRefY:要 S≡D(mod 2) 且 trunc((S+c)/2)==E,
+/// 则 putRefX=(S−D)/2、putRefY=(S+D)/2。解不出(格取不到、偏得离谱)返回 None。
+fn porter_grab_put_ref(env: &mut Environment, porter: u32, down_pt: CGPoint, slots: &PorterSlots) -> Option<(i32, i32)> {
+    let base = peek_ivar(env, porter, slots.base_tile).filter(|&b| b != 0)?;
+    let s_instance = env.objc.register_host_selector("instance".to_string(), &mut env.mem);
+    let s_shared = env.objc.register_host_selector("sharedManager".to_string(), &mut env.mem);
+    let s_screen_to_map = env
+        .objc
+        .register_host_selector("screenToMap:".to_string(), &mut env.mem);
+    let s_runtime_map = env.objc.register_host_selector("runtimeMap".to_string(), &mut env.mem);
+    let s_tile_at = env
+        .objc
+        .register_host_selector("tileAtPos:needDummy:".to_string(), &mut env.mem);
+    let s_line = env.objc.register_host_selector("line".to_string(), &mut env.mem);
+    let s_column = env.objc.register_host_selector("column".to_string(), &mut env.mem);
+    let coord_class = env.objc.get_known_class("Coord", &mut env.mem);
+    let wrapper_class = env.objc.get_known_class("WrapperManager", &mut env.mem);
+    if coord_class == nil || wrapper_class == nil {
+        return None;
+    }
+    let coord: id = msg_send(env, (coord_class, s_instance));
+    let wrapper: id = msg_send(env, (wrapper_class, s_shared));
+    if coord == nil || wrapper == nil {
+        return None;
+    }
+    let map_pt: CGPoint = msg_send(env, (coord, s_screen_to_map, down_pt));
+    let runtime_map: id = msg_send(env, (wrapper, s_runtime_map));
+    if runtime_map == nil {
+        return None;
+    }
+    let tile: id = msg_send(env, (runtime_map, s_tile_at, map_pt, true));
+    if tile == nil {
+        return None;
+    }
+    let base_tile: id = Ptr::from_bits(base);
+    let t_line: i32 = msg_send(env, (tile, s_line));
+    let t_col: i32 = msg_send(env, (tile, s_column));
+    let b_line: i32 = msg_send(env, (base_tile, s_line));
+    let b_col: i32 = msg_send(env, (base_tile, s_column));
+    let d = b_col - t_col;
+    let e = b_line - t_line;
+    let c = (t_col & 1) ^ 1;
+    // C 的截断除法(0x2f7c0 add r2,r2,r2,lsr#31 ; asr #1)。
+    let trunc_half = |v: i32| v / 2;
+    // [2026-12-13 第十九轮补查 R19N-2] 只取 S ≥ 0:原版 putRef 恒在占地范围内(S ≥ 0),截断除法等于向下取整,换列时底座格
+    // 一致平移;S < 0 时 trunc 向零取整,奇偶列算出的行差一行,从图身最下沿(底座两侧)起拖再横拖,建筑每跨一列上下跳 30 点。
+    // 解不出就退回占地中心(25a4e85 之前的做法)。
+    (0..=64)
+        .filter(|s| (s - d).rem_euclid(2) == 0 && trunc_half(s + c) == e)
+        .map(|s| ((s - d) / 2, (s + d) / 2))
+        .find(|&(rx, ry)| {
+            // 照 calcBaseTile 回算校验。
+            t_col + ry - rx == b_col && t_line + trunc_half(c + rx + ry) == b_line
+        })
+}
+
+/// [2026-11-07 第十九轮 R19-D-4] 抓取偏移收尾:把 putRef 复位到占地中心(原版 setPutRefToCenter),免得范围外的 putRef 留到
+/// 下一次 attachObjectWithHouseLevel:data:(0x29f1a)/岛上 attachObject:(0x26c23c)或放大时 moveToBaseTile:(0x2fe4a/0x270e08)
+/// 的 moveTo:(屏幕中心),让下一件物件按抓取偏移错位。原版 touchEnd: 在移动过时直接 state=1,不读 putRef,提前复位没有副作用。
+/// [2026-12-13 第十九轮补查 R19B-MAP-2] 调用点:touchEnd: 前置钩子、取消复位(ui_touch::reset_porters_after_cancel)、
+/// 最后一根手指抬起(ui_touch::handle_touches_up)、新物件进入摆放前(attachObjectWithHouseLevel:data: / attachObject: /
+/// beginToEdit: 前置钩子)。以前只靠前两处,另一指点 ✓ 完成摆放、两指同帧抬起、拖动中被弹框关掉交互时,原版不派发 touchEnd:,
+/// 抓取偏移留到下一件物件上。
+/// 以前给记下的摆放器发 setPutRefToCenter:岛上摆放器在回主村时被 +[NewScenePorter purgeSharedInstance]@0x26ae00 释放,
+/// 记录成了野指针,之后的复位会向已释放的对象发消息。现在只认仍是当前单例(Porter 0xb40968 / NewScenePorter 0xb40c04)的
+/// 摆放器,并照原版算法直接写内存,不发消息,绘制帧里调用也安全。
+pub fn porter_grab_restore(env: &mut Environment, why: &str) {
+    let porter = PORTER_GRAB.swap(0, O);
+    if porter == 0 {
+        return;
+    }
+    static N_LOG: AtomicU32 = AtomicU32::new(0);
+    if N_LOG.fetch_add(1, O) < 30 {
+        log!("[摆放] 抓取偏移收尾({}):putRef 复位到占地中心", why);
+    }
+    let slots = if peek_u32(env, 0xb40968) == Some(porter) {
+        &PORTER_SLOTS
+    } else if peek_u32(env, 0xb40c04) == Some(porter) {
+        &NEW_SCENE_PORTER_SLOTS
+    } else {
+        static N: AtomicU32 = AtomicU32::new(0);
+        if N.fetch_add(1, O) < 5 {
+            log!("[摆放] 抓取偏移收尾:摆放器 {:#x} 已不是当前单例(岛上摆放器已释放),只清记录", porter);
+        }
+        return;
+    };
+    porter_put_ref_to_center(env, porter, slots);
+}
+
+/// [2026-12-13 第十九轮补查] 诊断(无头命令 `dev porter`):两个摆放器单例的当前状态,只读内存。
+/// 每项:(类名, 摆放器指针, [state, prevTouchType, putRefX, putRefY], size, 底座格指针, 物件精灵指针, 是否留有抓取记录)。
+pub fn porter_debug_raw(env: &Environment) -> Vec<(&'static str, u32, [i32; 4], CGSize, u32, u32, bool)> {
+    let grab = PORTER_GRAB.load(O);
+    let mut out = Vec::new();
+    for (name, slot, slots) in [
+        ("Porter", 0xb40968u32, &PORTER_SLOTS),
+        ("NewScenePorter", 0xb40c04u32, &NEW_SCENE_PORTER_SLOTS),
+    ] {
+        let Some(porter) = peek_u32(env, slot).filter(|&p| p != 0) else {
+            continue;
+        };
+        let iv = |slot: u32| peek_ivar(env, porter, slot).map(|v| v as i32).unwrap_or(-1);
+        let size = peek_u32(env, slots.size)
+            .map(|off| env.mem.read(ConstPtr::<CGSize>::from_bits(porter + off)))
+            .unwrap_or(CGSize { width: 0.0, height: 0.0 });
+        out.push((
+            name,
+            porter,
+            [iv(slots.state), iv(slots.prev_touch_type), iv(slots.put_ref_x), iv(slots.put_ref_y)],
+            size,
+            peek_ivar(env, porter, slots.base_tile).unwrap_or(0),
+            peek_ivar(env, porter, slots.obj_sprite).unwrap_or(0),
+            grab == porter,
+        ));
+    }
+    out
+}
+
+/// [2026-12-13 第十九轮补查] 照 -[Porter setPutRefToCenter]@0x2f6a4 / -[NewScenePorter setPutRefToCenter]@0x270820:
+/// putRefX = (int)(size.width × 0.5)、putRefY = (int)(size.height × 0.5)(vcvt.s32.f32 向零截断)。
+fn porter_put_ref_to_center(env: &mut Environment, porter: u32, slots: &PorterSlots) {
+    let (Some(size_off), Some(rx_off), Some(ry_off)) = (
+        peek_u32(env, slots.size),
+        peek_u32(env, slots.put_ref_x),
+        peek_u32(env, slots.put_ref_y),
+    ) else {
+        return;
+    };
+    let size: CGSize = env.mem.read(ConstPtr::<CGSize>::from_bits(porter + size_off));
+    env.mem.write(MutPtr::<i32>::from_bits(porter + rx_off), (size.width * 0.5) as i32);
+    env.mem.write(MutPtr::<i32>::from_bits(porter + ry_off), (size.height * 0.5) as i32);
+}
+
+/// [2026-11-07 第十九轮] -[Porter touchEnd:]@0x30cc0 / -[NewScenePorter touchEnd:]@0x271728 前置钩子(同一分派点)。
+///   · 抓取偏移收尾(R19-D-4,见 [porter_grab_restore]);
+///   · 按下点记录里删掉这根手指;
+///   · R19-D-1 体验修正:进来时 prevTouchType 是 2(上一根手指刚抬起)或 3(取消)就改成 1,让原方法走 0x30cda→0x30d44 的
+///     「移动过」分支(state=1、编辑菜单 update:),不 setPutRefToCenter+moveTo:(抬起点)瞬移、也不 quickFinish。
+///     单指手势里 touchEnd: 之前一定是本手势的 0(点按)或 1(移动过),2/3 只会出现在「另一根手指已抬起/取消之后」:
+///     拇指搭在屏幕边上、另一指拖好建筑抬起后再松开拇指,原版 iPad 上搭着的手指几乎总有亚点级移动(prevTouchType=1),
+///     我们按手指的起拖阈值把它吞成 0 位移,它的抬起就成了一次单击,建筑瞬移到拇指下。这是阈值放大的偏差,不改原版逻辑。
+fn porter_touch_end(env: &mut Environment, slots: &PorterSlots) {
+    porter_grab_restore(env, "摆放器收到抬起");
+    let regs = *env.cpu.regs();
+    let porter = regs[0];
+    if let Some(finger) = crate::frameworks::uikit::ui_touch::dispatch_single_finger() {
+        PORTER_BODY_DOWN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&(_, f, _)| f != finger);
+    }
+    let prev = peek_ivar(env, porter, slots.prev_touch_type);
+    if matches!(prev, Some(2) | Some(3)) {
+        if let Some(off) = peek_u32(env, slots.prev_touch_type) {
+            env.mem.write(MutPtr::<i32>::from_bits(porter + off), 1);
+            static N: AtomicU32 = AtomicU32::new(0);
+            if N.fetch_add(1, O) < 20 {
+                log!(
+                    "[摆放] 另一根手指先抬起后,这根手指抬起(上次类型 {}):按「移动过」收尾,不瞬移、不确认",
+                    prev.unwrap_or(0)
+                );
+            }
+        }
+    }
+}
+
+/// [2026-12-13] 进岛后清掉主村留下的建造商店单例,岛上第一次点「建造」从岛上的商店首页开始。
+/// 建造商店 NewStyleStoreMainLayer 是主村和岛共用的单例(静态 0xb40ff4),关掉时保留上次打开的子页
+/// (-[NewStyleStoreMainLayer showWithTarget:selector:]@0x3aee78 的 0x3af294 起:子视图还在就接着显示)。
+/// 原版换场景时会清它:回主村在 -[LoadingMainVillage updateLoading:]@0x254594,离开主村在
+/// -[VillageMenuLayer dealloc]@0x5edc8(连同 CropViewLayer)。实测(MOLE_TRACE)进岛时 InGameScene 走了 dealloc,
+/// VillageMenuLayer 没有,商店单例原样带到岛上:新号在主村「趣味设施」买完面包房再进岛,点「建造」打开的是主村
+/// 那一页(主村的商品、图标缺失),引导箭头指着返回。这里在进岛后的第一个岛节拍(宿主自排的选择子,可以发消息)
+/// 照原版 dealloc 里那一句发 +[NewStyleStoreMainLayer purgeSharedInstance]@0x3ae554;商店正开着(有父节点)就不动。
+fn island_purge_village_store(env: &mut Environment) {
+    if !ISLAND_STORE_PURGE_PENDING.swap(false, O) {
+        return;
+    }
+    let Some(store_bits) = peek_u32(env, 0xb40ff4).filter(|&p| p != 0) else {
+        return;
+    };
+    let store: id = Ptr::from_bits(store_bits);
+    let s_parent = env.objc.register_host_selector("parent".to_string(), &mut env.mem);
+    let parent: id = msg_send(env, (store, s_parent));
+    if parent != nil {
+        log!("[MOLECHEAT] island: 建造商店正开着,不清主村留下的商店单例");
+        return;
+    }
+    let cls = env.objc.get_known_class("NewStyleStoreMainLayer", &mut env.mem);
+    if cls == nil {
+        return;
+    }
+    let s_purge = env
+        .objc
+        .register_host_selector("purgeSharedInstance".to_string(), &mut env.mem);
+    let _: () = msg_send(env, (cls, s_purge));
+    log!("[MOLECHEAT] island: 已清掉主村留下的建造商店单例(原版在 VillageMenuLayer dealloc 里清)");
+}
+
+/// [2026-11-07 第十九轮 R19-E-3] 小游戏期间把 iOS 屏幕边缘的系统手势改成「先交给游戏、再划一次才给系统」。
+/// 平时(a448c75)设 SDL_IOS_HIDE_HOME_INDICATOR=1:主屏指示条自动隐藏、系统手势一次生效;但切水果等划动类小游戏从底边往上
+/// 起刀会直接回主屏、从顶边往下划会拉出通知中心,这一刀被系统取消。原版 iOS 5/6 隐藏状态栏的全屏应用,下拉通知中心本来就要
+/// 两次。-[MiniGameManager startMiniGame:playType:callbackTarget:select:]@0xf3e34 进场时设 "2"(SDL 的
+/// preferredScreenEdgesDeferringSystemGestures 返回 UIRectEdgeAll;代价是这期间主屏指示条常亮,SDL 让两者互斥),所有小游戏的
+/// 统一出口 -[MiniGameManager endMiniGame]@0xf4730 改回 "1"。只设 SDL 提示、不发宿主消息;其它平台空操作。
+/// [2026-12-13 第十九轮补查 R19X-MAP-1] 长屏上小岛(扩地少、可视区宽 1590)拖地图只能停在两个位置、来回跳 80 点。
+/// 原版 -[InGameLayer zoom:touch2:]@0x240640 把最小缩放定为 max(winW/可视区宽, winH/可视区高)(0x2406ee / 0x2406f6 两个
+/// vdiv,可视区取 -curVisibleArea@0x240308),保证缩放后的可视区不比屏幕小;但进岛的初始缩放固定 1.0,没经过这条下限。
+/// iPad 宽 1024 < 1590 没事;手机宽 1670 时 1.0 × 1590 < 屏宽,-[InGameLayer checkBounding]@0x240434 的左右界反了,
+/// 位置每次都被夹到两端之一。这里只把原版自己的缩放下限提前到进岛后应用:当前缩放低于下限就 setScale: 到下限,再让原版
+/// checkBounding 夹位置。4:3 和 iPad 上下限 ≤ 1,不触发。在岛存档节拍里调用(宿主自排的选择子,栈上没有游戏方法体,可以发消息)。
+/// [2026-12-24 第二十轮] 岛图层建好时先应用一次(initIconParent),进岛第一秒不再跳一下;节拍里的这次照旧兜底(岛上扩地、转屏后)。
+fn island_apply_min_zoom(env: &mut Environment) {
+    let Some(mgr) = peek_u32(env, 0xb40be0).filter(|&p| p != 0) else {
+        return;
+    };
+    let Some(layer_bits) = peek_ivar(env, mgr, 0xb06008).filter(|&p| p != 0) else {
+        return;
+    };
+    island_fit_min_zoom(env, Ptr::from_bits(layer_bits));
+}
+
+fn island_fit_min_zoom(env: &mut Environment, layer: id) {
+    let s_area = env.objc.register_host_selector("curVisibleArea".to_string(), &mut env.mem);
+    let s_scale = env.objc.register_host_selector("scale".to_string(), &mut env.mem);
+    let area: CGRect = msg_send(env, (layer, s_area));
+    let (aw, ah) = (area.size.width, area.size.height);
+    if !(aw > 1.0 && ah > 1.0) {
+        return;
+    }
+    let win_w = UI43_W + 2.0 * ui43_offset_x(env);
+    let min = (win_w / aw).max(768.0 / ah);
+    let cur: f32 = msg_send(env, (layer, s_scale));
+    if !(min > 1.0 && cur + 0.001 < min && min < 4.0) {
+        return;
+    }
+    let s_set = env.objc.register_host_selector("setScale:".to_string(), &mut env.mem);
+    let s_check = env.objc.register_host_selector("checkBounding".to_string(), &mut env.mem);
+    let _: () = msg_send(env, (layer, s_set, min));
+    let _: () = msg_send(env, (layer, s_check));
+    log!(
+        "[MOLECHEAT] island: 可视区 {:.0}×{:.0} 比屏幕 {:.0}×768 小,按原版缩放下限把地图缩放 {:.3} → {:.3}",
+        aw, ah, win_w, cur, min
+    );
+}
+
+/// [2026-12-13 第十九轮补查 R19X-MG-1] 小游戏进行中(startMiniGame… 到 endMiniGame 之间)。window.rs 据此不合并排队的移动:
+/// 切水果 -[TouchTrailLayer ccTouchMoved:…]@0x143e20 按下发的采样点逐个判定,eed036b 的按帧合并在 iOS 和掉帧机型上让判定点
+/// 只剩帧率那么多,快划更容易漏切。小游戏里恢复成合并之前(1.0.1)的逐条下发。
+pub static MINI_GAME_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// [2026-12-24 第二十轮] 占卜的奖池已经取到(onGetDivineDataListFinished 之后),直到下一次进占卜屋。
+///
+/// 原版缺口:-[MiniGameManager enterMiniGame:stage:]@0xf41ba 进占卜屋时排一个 8 秒的取奖池超时
+/// (onGetDivineDataListFailed),奖池取到后不注销,退出占卜屋也不注销,到点照样执行 0xf4a4c setGameMode:1 与
+/// 0xf4a66 setIsInteractEnabled:1。两个后果:
+/// - 占卜途中模式从 5(小游戏)变成 1(普通),枯萎弹窗 -[WiltWarningLayer open](只在模式 1 时弹)盖到占卜画面上;没关掉它
+///   就点「拿走所有奖励」,Porter 见有弹层拒绝上手,奖品一件都摆不出来,全丢;
+/// - 进门又马上退出、8 秒内开始搬动别的建筑,模式从 2(移动)变成 1,确认按钮走成「新建」,旁边多出一座。
+/// 奖池已到时吞掉这两次改状态;超时回调里的自我注销、收起转圈照常;奖池真没到时标志为假,原版的超时恢复不变。
+static DIVINE_LIST_OK: AtomicBool = AtomicBool::new(false);
+
+fn mini_game_edge_gestures(starting: bool) {
+    MINI_GAME_ACTIVE.store(starting, O);
+    #[cfg(target_os = "ios")]
+    {
+        sdl2::hint::set("SDL_IOS_HIDE_HOME_INDICATOR", if starting { "2" } else { "1" });
+        log!(
+            "[小游戏] {}:屏幕边缘系统手势{}",
+            if starting { "进场" } else { "退场" },
+            if starting { "改为先交给游戏" } else { "恢复一次生效" }
+        );
+    }
+    #[cfg(not(target_os = "ios"))]
+    log!("[小游戏] {}", if starting { "进场" } else { "退场" });
+}
+
+/// [2026-12-24 第二十轮] 让某个参数寄存器里的对象活到本次事件结束(自动释放池排空时才析构),真方法照常执行。
+/// 用途:原版有几处先把对象移出唯一持有者、再读它的成员。iOS 上刚释放的内存内容还在,碰巧读得到;touchHLE 释放即清零,读到 0。
+fn keep_alive_for_guest(env: &mut Environment, reg: usize) {
+    let r = env.cpu.regs();
+    let saved = [r[0], r[1], r[2], r[3]];
+    let obj: id = Ptr::from_bits(saved[reg]);
+    if obj != nil {
+        retain(env, obj);
+        autorelease(env, obj);
+    }
+    env.cpu.regs_mut()[0..4].copy_from_slice(&saved);
+}
+
 pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> bool {
+    if class == "MiniGameManager" {
+        if sel == "startMiniGame:playType:callbackTarget:select:" {
+            mini_game_edge_gestures(true);
+            // 7 = 占卜(见 DIVINE_LIST_OK)。别的小游戏不清:刚离开占卜屋时那个超时可能还没到点。
+            if env.cpu.regs()[2] == 7 {
+                DIVINE_LIST_OK.store(false, O);
+            }
+        } else if sel == "onGetDivineDataListFinished" {
+            DIVINE_LIST_OK.store(true, O);
+        } else if sel == "endMiniGame" {
+            mini_game_edge_gestures(false);
+        } else if sel == "onGetDivineDataListFailed" {
+            // [2026-12-13 第十九轮补查 R19N-5] 占卜屋取奖池超时(-[MiniGameManager onGetDivineDataListFailed]@0xf49bc)自己恢复
+            // 村庄状态、不经过 endMiniGame,这里一并收尾。
+            // [2026-12-14] 只在占卜没开起来时收尾:这个超时定时器是 enterMiniGame:stage:@0xf41ba 排的,成功回调
+            // onGetDivineDataListFinished@0xf4a6c 并不注销它,奖池到了以后它照样触发一次(实测进场后几秒)。那时
+            // m_curMiniGame(+236,0xf4ac2 写入 DivineGame)已经有值,占卜正在进行,不能标成退场。
+            let this = env.cpu.regs()[0];
+            let running = peek_ivar(env, this, 0xb04530).map_or(false, |p| p != 0);
+            if !running {
+                mini_game_edge_gestures(false);
+            }
+        }
+        // MiniGameManager 的其它钩子在下面照常处理。
+    }
+    // [2026-12-25 第二十轮] 挖矿进场偶尔永久卡死:-[MinerGame makePoint:]@0x1387a8 随机找落点,离别的石头太近就重来
+    // (0x13886c),没有次数上限。15 块要在 460×270 的框里两两错开 70 以上,前面的摆得不巧时一个空位都不剩,主线程永远转不
+    // 出来(模拟 20 万局,约每 150 局一次)。摆得下的局几乎都在 2 万次以内摆好,试满就地放下:最多和旁边那块叠住一部分,
+    // updateAllStone@0x139bb0 逐块判距离,照样敲得到。敲碎后重生走同一个方法(0x139654):第 0 块重生不查距离(0x138710),
+    // 会占掉别的石头的原位,之后那块重生也可能没有空位(约每万局一次),同样靠这里放行。
+    if class == "MinerGame" {
+        static TRIES: AtomicU32 = AtomicU32::new(0);
+        if sel == "makePoint:" {
+            TRIES.store(0, O);
+        } else if sel == "canBuild:frontId:" && TRIES.fetch_add(1, O) >= 20_000 {
+            log!("[挖矿] 框里没有空位了,这块石头就地放下");
+            env.cpu.regs_mut()[0] = 1;
+            return true;
+        }
+    }
+    // [2026-12-13 第十九轮补查 R19N-5] 占卜屋不联网进不去的分支:-[MiniGameManager enterMiniGame:stage:] 在 0xf44ae 调
+    // [GameManager setIsInteractEnabled:] 恢复村庄后直接返回(返回地址 0xf44b2),同样不经过 endMiniGame。
+    if class == "GameManager"
+        && sel == "setIsInteractEnabled:"
+        && MINI_GAME_ACTIVE.load(O)
+        && env.cpu.regs()[14] & !1u32 == 0xf44b2
+    {
+        mini_game_edge_gestures(false);
+    }
+    // [2026-12-24 第二十轮] 奖池已到,吞掉没注销的占卜超时定时器改的两处状态(见 DIVINE_LIST_OK)。
+    if class == "GameManager" && DIVINE_LIST_OK.load(O) {
+        let lr = env.cpu.regs()[14] & !1u32;
+        if (sel == "setGameMode:" && lr == 0xf4a50)
+            || (sel == "setIsInteractEnabled:" && lr == 0xf4a6a)
+        {
+            log!("[占卜] 奖池已取到,忽略 8 秒超时回调的 {}", sel);
+            return true;
+        }
+    }
+    // [2026-12-24 第二十轮] 以前的版本里,占卜超时会把「搬动」变成「新建」(见 DIVINE_LIST_OK),多出来的那座矿洞、占卜屋已经写进
+    // 存档。它们只许有一座,原版既不让收(-[EditMenuLayer attach:…] 0x4cd86)也不让拆(-[EditMenuLayer onButtonDeleteSelected:]
+    // 0x5177a),就永远占着地。同一种有两座以上时让删除按钮照原版的流程走(先弹「确定要拆掉」),拆到只剩一座就和原来一样。
+    if sel == "destroyable" && env.cpu.regs()[14] & !1u32 == 0x5177a {
+        let saved: [u32; 4] = env.cpu.regs()[0..4].try_into().unwrap();
+        let data: id = Ptr::from_bits(saved[0]);
+        let mut extra = false;
+        if data != nil {
+            let s = crate::mole_dev::sel(env, "limit_count");
+            let limit: i32 = msg_send(env, (data, s));
+            if limit == 1 {
+                let s = crate::mole_dev::sel(env, "objectId");
+                let oid: i32 = msg_send(env, (data, s));
+                let om = crate::mole_dev::singleton(env, "ObjectManager", "sharedManager");
+                let s = crate::mole_dev::sel(env, "objectCount:type:");
+                let count: i32 = msg_send(env, (om, s, oid, 2i32));
+                extra = count >= 2;
+                if extra {
+                    log!("[摆放] 只许有一座的建筑 {} 有 {} 座,可以拆掉多出来的", oid, count);
+                }
+            }
+        }
+        env.cpu.regs_mut()[0..4].copy_from_slice(&saved);
+        if extra {
+            env.cpu.regs_mut()[0] = 1;
+        }
+        return extra;
+    }
+    // 拆掉它时头上的图标牌要一起摘。牌子直接挂在村庄层上(-[GameRoomFlag initWithObjectTarget:…] 0xdba6e),不跟着建筑走;原版能拆的
+    // 建筑都没有牌子,-[Porter removeEditObject]@0x2f324、-[Building reset] 都不管它,会悬在空地上直到重进村。
+    // 0x2f3fa 是那里唯一一次 unsetTiles 的返回地址(已经点过确定,建筑还完整)。removeFunctionIcon@0xda7b8 可能又挂回游戏牌,所以排在前面。
+    if class == "Building" && sel == "unsetTiles" && env.cpu.regs()[14] & !1u32 == 0x2f3fa {
+        let saved: [u32; 4] = env.cpu.regs()[0..4].try_into().unwrap();
+        let state: id = Ptr::from_bits(peek_ivar(env, saved[0], 0xb03f78).unwrap_or(0));
+        if state != nil {
+            for name in ["removeFunctionIcon", "removeGameIcon"] {
+                let s = crate::mole_dev::sel(env, name);
+                let _: () = msg_send(env, (state, s));
+            }
+        }
+        env.cpu.regs_mut()[0..4].copy_from_slice(&saved);
+        return false;
+    }
+    // [2026-12-24 第二十轮] 活动公告板领奖(或点确定)后活动中心关不掉、中间一片空白:-[ActivityBulletinLayer closeActionCenter]
+    // @0x3a8c78 先用 detach(0x3a8c8c)把自己移出父节点——那是唯一的持有者,当场析构清零——再读 selector_/target_(0x3a8cb4 起)
+    // 去通知 -[ActionCenterLayer closeActionLayer],读到 0,收尾(注销触摸、恢复村庄界面)整个没跑。先保住它。
+    if class == "ActivityBulletinLayer" && sel == "closeActionCenter" {
+        keep_alive_for_guest(env, 0);
+        return false;
+    }
+    // [2026-12-24 第二十轮] 漂流瓶点开后奖励到账、瓶子图却留在村里:-[Object processTouched]@0x3e100 在 0x3e3fe 先把自己移出
+    // 物件表(唯一的持有者),再在 0x3e440 读精灵指针去移除图片,读到 0。不 return,removeObject: 的其它处理照常。
+    if class == "ObjectManager"
+        && sel == "removeObject:"
+        && env.cpu.regs()[14] & !1u32 == 0x3e402
+    {
+        keep_alive_for_guest(env, 2);
+    }
+    // [2026-12-24 第二十轮] 占卜一次抽到多件物品时逐件摆放。-[VillageMenuLayer onAddAllDivineGifts]@0x62cd4 把当前这件
+    // 交给 Porter 后先 removeObjectAtIndex:(0x62e6a,数组是奖品唯一的持有者,当场释放),再向它要编号去问
+    // canBeEditedObject:(0x62e9a),是就停下等玩家确认,确认后才接下一件。iOS 上刚释放的内存内容还在,读得到编号;
+    // touchHLE 释放即清零,对象变成空、编号读成 0,canBeEditedObject:0 返回否,原版以为这件不用摆,马上接着取下一件:
+    // 前一件被顶掉,成了染红、点不动、不进存档的残影。这里把编号换回同一方法 0x62d7a 已记下的 cuObjectId_。
+    // Porter 手上确实有东西才换:有弹层时上手会被拒绝,仍答「是」就会永远等一个不存在的确认。
+    if class == "ObjectManager" && sel == "canBeEditedObject:" {
+        let (this, id, lr) = {
+            let r = env.cpu.regs();
+            (r[4], r[2], r[14] & !1u32)
+        };
+        if lr == 0x62e9e && id == 0 {
+            let holding = peek_u32(env, 0xb40968)
+                .filter(|&porter| porter != 0)
+                .and_then(|porter| peek_ivar(env, porter, 0xb03284))
+                .is_some_and(|sprite| sprite != 0);
+            let current = peek_ivar(env, this, 0xb035a8).unwrap_or(0);
+            log!("[占卜] 逐件摆放:当前物件 {},Porter 已拿起:{}", current, holding);
+            if holding {
+                env.cpu.regs_mut()[2] = current;
+            }
+        }
+        return false;
+    }
+    if (class == "Porter" || class == "NewScenePorter")
+        && (sel == "touchBegan:" || sel == "touchMove:" || sel == "touchEnd:")
+    {
+        let lr = env.cpu.regs()[14] & !1u32;
+        let slots = if class == "Porter" && lr == 0x30a78 {
+            Some(&PORTER_SLOTS)
+        } else if class == "NewScenePorter" && lr == 0x2714e0 {
+            Some(&NEW_SCENE_PORTER_SLOTS)
+        } else {
+            None
+        };
+        if let Some(slots) = slots {
+            match sel {
+                "touchBegan:" => porter_body_drag(env, PorterTouch::Began, slots),
+                "touchMove:" => porter_body_drag(env, PorterTouch::Moved, slots),
+                _ => porter_touch_end(env, slots),
+            }
+        }
+        return false;
+    }
+    // [2026-12-13] 宽屏:贴右缘的界面上的新手引导箭头跟着贴右。
+    // -[ArrowSprite attach4UI:type:]@0x131ff0 用写死的 1024 设计坐标摆箭头,而它指的东西按 winSize 真实宽度贴右缘:
+    //   · 0x13227e:指主界面右下「建造」按钮,iPad (886,46),箭头挂在 VillageMenuLayer 上;
+    //   · 0x13269c:指右侧信息抽屉(CropInfoView)里的按钮,iPad (700,100)/(700,220)/(672,80),箭头挂在 CropInfoView 上;
+    //   · 0x1324b8:岛上引导第 5 步,指水果店抽屉(ShoppingView)里的进货按钮,iPad (940,140),箭头挂在 NewSceneVillageMenuLayer 上。
+    // 这几个层都不右移、拿真实宽,宽屏下按钮和抽屉在右缘,箭头却留在屏幕中间(1670 宽时差 646 点,指着空地)。
+    // 这里只给这三个调用点的 x 加上 (真实宽 − 1024),和它们指的东西同样的位移;原生 4:3 位移为 0,不变。
+    // 其余调用点(商店格子、地图物件等)挂在已居中的层或地图上,不动。
+    if class == "ArrowSprite" && sel == "setArrowPos:direction:" {
+        let lr = env.cpu.regs()[14] & !1u32;
+        if ui43_mode() && matches!(lr, 0x132282 | 0x1324bc | 0x1326a0) {
+            let shift = 2.0 * ui43_offset_x(env);
+            let x = f32::from_bits(env.cpu.regs()[2]);
+            if shift > 0.0 {
+                env.cpu.regs_mut()[2] = (x + shift).to_bits();
+            }
+            log!("[UI43] 贴右引导箭头 x {} → {}(调用点 {:#x})", x, x + shift, lr);
+        } else {
+            log_dbg!("[UI43] 引导箭头 setArrowPos 调用点 {:#x},不换算", lr);
+        }
+        return false;
+    }
+    // [2026-12-13 第十九轮补查 R19B-MAP-2] 新物件进入摆放(仓库/商店取出、编辑模式拿起)前,抓取偏移一定复位,
+    // 见 [porter_grab_restore]。只写内存、不发消息。
+    if (class == "Porter" && (sel == "attachObjectWithHouseLevel:data:" || sel == "beginToEdit:"))
+        || (class == "NewScenePorter" && (sel == "attachObject:" || sel == "beginToEdit:"))
+    {
+        porter_grab_restore(env, "新物件进入摆放前");
+    }
+    if sel == "attachObjectWithHouseLevel:data:" {
+        if class == "Porter" {
+            porter_reattach_diag(env);
+            // [2026-10-28] 放下后若是红色(邻位全满),由运行循环受理点往外找最近的空位(见 porter_free_spot_poll)。
+            PORTER_FREE_SPOT_PENDING.store(true, O);
+        }
+        return false;
+    }
     // ★[2026-06-22 飞机进岛卡死修复] 离线黄金岛总开关 ENABLE_NEWSCENE_ISLAND 默认 ON(飞机/作弊菜单
     // 两条进岛路径等价)。仅【在线模式】(--allow-network-access)强制 OFF——在线下岛 hook(网络门强制
     // 在线/吞包/解活锁)会干扰私服真连接,且在线岛非功能点;离线(默认)保持 ON,飞机点击即进岛。
@@ -9593,15 +11514,67 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> bool {
     // [MoleWorld 宽屏适配·居中偏移] 白名单 UI 根层进场 → 整体右移居中(见 ui43_center_on_enter)。
     // 永远 return false 让真 onEnter 继续跑(只是顺手改了 position)。
     if sel == "onEnter" && ui43_mode() {
+        // [2026-10-24 iPhone Duo] 标题页按钮菜单挂在宽版底图下,先把菜单原点拉回屏幕左边(见 main_menu_wide_align)。
+        match class {
+            "MainMenuScene" => main_menu_wide_align(env),
+            "CameraLayer" => camera_button_align(env),
+            "SharedInterfaceLayer" => shared_vines_align(env),
+            _ => {}
+        }
         ui43_center_on_enter(env);
         return false;
     }
+    if class == "CCTexture2D" && sel.starts_with("initWith") {
+        wide_bg_full_color(env, sel);
+        return false;
+    }
+    if sel == "initIconParent" && matches!(class, "VillageLayer" | "HolidayVillageLayer") {
+        let saved = [
+            env.cpu.regs()[0],
+            env.cpu.regs()[1],
+            env.cpu.regs()[2],
+            env.cpu.regs()[3],
+        ];
+        let layer: id = Ptr::from_bits(saved[0]);
+        if class == "HolidayVillageLayer" {
+            island_fit_min_zoom(env, layer);
+        }
+        village_view_clamp(env, layer);
+        for (i, v) in saved.iter().enumerate() {
+            env.cpu.regs_mut()[i] = *v;
+        }
+        return false;
+    }
+    // 客服页的反馈网页早已关停,永远等不到关闭回调 onFeedbackViewClosed 来恢复:不停画面(0x3a4b44 等四处)。
+    if class == "CustomerServiceLayer" && sel == "pauseGame" {
+        return true;
+    }
+    if class == "CCTableView" && ui43_mode() {
+        let lr = env.cpu.regs()[14] & !1u32;
+        if (sel == "tableViewWithDataSource:size:" && lr == 0xab1d2) || (sel == "reloadData" && lr == 0xab372) {
+            photo_list_fit(env, lr);
+        } else if sel == "setTouchRect:" && matches!(lr, 0x13cb2e | 0x13fca2 | 0x15721e | 0x16a844) {
+            // 依次是切水果、挖矿石、打木桩、拍虫子的选关初始化。抬手时原版先按真实触点找到格子，再用 touchRect
+            // 复核按下的位置(0x9202a)。只把左右边界放到可见边缘，高度和滑动范围照旧。
+            let sp = env.cpu.regs()[13];
+            let width: f32 = env.mem.read(ConstPtr::from_bits(sp));
+            let off = ui43_offset_x(env);
+            if width == UI43_W && off > 0.0 && env.cpu.regs()[2] == 0 {
+                env.cpu.regs_mut()[2] = (-off).to_bits();
+                env.mem.write(MutPtr::from_bits(sp), width + off * 2.0);
+            }
+        }
+    }
     // [2026-09-16] 宽屏宽版底图按设计锚点对齐(见 wide_bg_align_on_add_child);不 return,下面的 UI43 臂照常处理。
-    if sel == "addChild:z:tag:" && crate::window::is_widescreen() {
+    if sel == "addChild:z:tag:" && (class == "WashRoomGame" || crate::window::is_widescreen()) {
         wide_bg_align_on_add_child(env);
     }
     // [MoleWorld 宽屏适配·居中偏移 v2] 已右移根层收到迟到的全宽背景子节点 → 当场拉伸铺满(见 ui43_on_add_child)。
     if ui43_mode() && (sel == "addChild:" || sel == "addChild:z:" || sel == "addChild:z:tag:") {
+        // 拍照相框的上下两条(见 photo_frame_fit)。
+        if sel == "addChild:" && matches!(env.cpu.regs()[14] & !1u32, 0xac200 | 0xac20a) {
+            photo_frame_fit(env);
+        }
         ui43_on_add_child(env);
         return false;
     }
@@ -9882,7 +11855,7 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> bool {
 
     // [同步 iOS 2026-09-24 · 91eb00f] 下面这一块是 iOS 无 JIT 解释器上「点好友卡死 + 返回主村空村」根治在本文件里的部分,
     //   整块 #[cfg(target_os = "ios")]:桌面(JIT)上发包风暴很快跑完、main 一直放行原方法,离线点好友也已由上面 F9-4
-    //   弹「需要联网」提示,不进好友村;桌面不记 MAPDATA_PTR,messages.rs 里按指针保护地图字典的那条也就不会生效。
+    //   弹「需要联网」提示,不进好友村。
     //   位置:放在新模块调度【之后】(iOS 分支原来在 UI43 臂之后、模块调度之前)。mole_activity 的离线回环要按命令号先拿到
     //   sendPacket:commandId:,它不认识的命令(返回 None,寄存器已恢复)才落到这里被吞;黄金岛会话里下面岛臂的吞包本来也是吞。
     #[cfg(target_os = "ios")]
@@ -9951,26 +11924,6 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> bool {
         // 实测:曾在此对 loadMapFromData: 加"读 mapdata.count"的诊断 → 主村地图加载失败、整屏纯绿(HUD 正常)。
         // 规则:intercept 里做 msg_send 只允许配 `return true`(吞掉该调用);要观测放行路径,另找安全时机
         // (如帧边界、或在 host 实现的框架函数里),不要在派发前动寄存器。
-
-        // [MoleWorld iOS · P0 返回主村空村 · 修复的一半] 记住那份【地图数据字典】的指针。
-        // 首次进村走 -[GameManager loadMapFromData:](无 selector 版本),其 arg1(r2)就是完整的地图字典
-        // (实测 count=7)。记下它,messages.rs 便可按【指针精确比对】吞掉后续对这一个字典的
-        // removeAllObjects —— 因为 -[GameData loadMapData](0x79054)会"先清空再读 map.dat",而离线读档
-        // 失败时它永不回填(失败分支 resetUserGameData 的返回值被调用方丢弃),导致返回主村时
-        // -[GameManager loadMapFromData:selector:mapData:forNPC:] 在 0x20b16 命中 `count==0` 早退 →
-        // 背景画了但一个 loadMapObjects 都不跑 = 只剩背景。详见 memory: moleworld-return-home-empty-solved。
-        // 纯读寄存器 + host 字典 count,不发任何消息(见上方血泪教训),放行路径安全。
-        if !env.options.network_access && sel == "loadMapFromData:" {
-            let r2 = env.cpu.regs()[2];
-            if let Some(n) = crate::frameworks::foundation::ns_dictionary::host_dict_count(
-                env,
-                crate::objc::id::from_bits(r2),
-            ) {
-                if n > 0 && MAPDATA_PTR.swap(r2, O) != r2 {
-                    log!("[MOLECHEAT] 记住地图数据字典 {:#x}(count={}),将保护它不被清空", r2, n);
-                }
-            }
-        }
     }
 
     // ===== ONLINE MODE:登录通行证绕过 + 米米号注入(全 gate 在 online_login_mimi) =====
@@ -9997,7 +11950,57 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> bool {
         //     type 8 的回调就是 onButtonChangeIDSelected: 本身(原方法不读 sender,r2 任意),玩家点「确定」后照原版继续
         //     (重拉存档语义不变),不改账号;之后再点直接走原版。按钮回调不在 drawScene 帧栈上,同 F12-10 的用法。
         //   · 登录包发出前 / 守卫不通过 / 槽值异常:一律放行原方法(= 修前行为)。
-        if class == "MainMenuScene" && sel == "onButtonChangeIDSelected:" && LOGIN_PKT_SENT.load(O)
+        // [2026-10-05 伪原版登录] 账号菜单模式、还没有账号(没记住、启动器也没给):
+        //   · 标题「点击进入游戏」改为弹原版账号菜单(和「切换账号」同一路径),先登录再进村,不以游客身份离线开档;
+        //   · 原版自己连上服务器后发的游客登录包(米米号 0)拦掉 —— 选号成功后由原版回调用选中的号重新登录。
+        if account_menu_mode() && !LOGIN_ARMED.load(O) {
+            // 启动时的新设备注册检查(LoadingLayer checkRegister@0x12fe94):不可达且本机没有米米号时原版弹
+            // 「你的设备现在无法连接网络…」再进标题。账号菜单模式下登录走账号菜单,不需要这条提示,也不做设备注册:
+            // 照原版「本机已有米米号」那条分支(0x12ff88)直接 loadMenuScene。先照原方法开头把自己从调度器摘掉。
+            if class == "LoadingLayer" && sel == "checkRegister" {
+                let this: id = Ptr::from_bits(env.cpu.regs()[0]);
+                let sched_cls = env.objc.get_known_class("CCScheduler", &mut env.mem);
+                let shared = island_sel(env, "sharedScheduler");
+                let sched: id = msg_send(env, (sched_cls, shared));
+                let unsched = island_sel(env, "unscheduleSelector:forTarget:");
+                let cr = island_sel(env, "checkRegister");
+                let _: () = msg_send(env, (sched, unsched, cr, this));
+                let lm = island_sel(env, "loadMenuScene");
+                let _: () = msg_send(env, (this, lm));
+                log!("[MOLECHEAT] 账号菜单模式:跳过新设备注册与无网提示,直接进标题画面(登录走账号菜单)");
+                return true;
+            }
+            if class == "MainMenuScene" && sel == "onButtonPlaySelected:" {
+                let scene = env.cpu.regs()[0];
+                if let Some(enable_ptr) = mainmenu_change_id_guard(env, scene) {
+                    env.mem.write(enable_ptr, 0u8);
+                    if mimi != 0 {
+                        // 记住的号(或启动器指定的号):照原版「进入游戏」直接登录进村。
+                        arm_online_login(mimi);
+                        log!("[MOLECHEAT] 账号菜单模式:「进入游戏」用记住的账号登录 米米号={}", mimi);
+                    } else {
+                        PENDING_SHOW_LOGIN.store(scene, O);
+                        log!("[MOLECHEAT] 账号菜单模式:还没有账号,「进入游戏」改为弹原版账号菜单");
+                    }
+                    env.cpu.regs_mut()[0] = 0;
+                    return true;
+                }
+            }
+            // 没选号之前不建立游戏服连接(打开菜单时原版 showLoginView 会 reconnectUsingNewHD → establishConnection):
+            // 否则这条连接只能发游客登录包,拦掉后又会在服务端「60 秒内必须登录」到点被断开。选号成功后原版回调
+            // onTaomeeLoginViewDidUnload… 会再调 establishConnection(那时已武装,放行)。
+            if class == "NetworkManager" && sel == "establishConnection" {
+                log!("[MOLECHEAT] 账号菜单模式:还没选号,暂不连接游戏服");
+                return true;
+            }
+            if class == "NetworkManager" && sel == "loginWithDeviceInfoAndUserIDInfoInSendType:" {
+                log!("[MOLECHEAT] 账号菜单模式:还没选号,拦下游客登录包(选号后由原版回调重新登录)");
+                return true;
+            }
+        }
+        if class == "MainMenuScene"
+            && sel == "onButtonChangeIDSelected:"
+            && (LOGIN_PKT_SENT.load(O) || account_menu_mode())
         {
             let scene = env.cpu.regs()[0];
             if let Some(enable_ptr) = mainmenu_change_id_guard(env, scene) {
@@ -10101,7 +12104,7 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> bool {
         // (2) 登录密码 MD5 块的明文来源:taomeePassword getter 返回 MOLE_PASSWORD。
         //     未设则不拦(空哈希,宽松服务器接受)。
         if LOGIN_ARMED.load(O) && class == "TaomeeUserInfo" && sel == "taomeePassword" {
-            if let Ok(p) = std::env::var("MOLE_PASSWORD") {
+            if let Some(p) = login_password() {
                 let ns = crate::frameworks::foundation::ns_string::from_rust_string(env, p);
                 // [扫描修 2026-09-15] F10-7 getter 返回值按 Cocoa 约定是 autoreleased(游戏不会 release 它),
                 //   以前直接返回 from_rust_string 的 +1 → 每次读密码泄漏一个串。
@@ -10111,12 +12114,15 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> bool {
             }
         }
         // (G1) Gate A(onButtonChangeIDSelected:)+ Gate C(onTaomeeLoginViewDidUnload:)。
-        if LOGIN_ARMED.load(O) && class == "NetworkManager" && sel == "isReachable" {
+        if (LOGIN_ARMED.load(O) || (account_menu_mode() && MENU_REQUESTED.load(O))) && class == "NetworkManager" && sel == "isReachable" {
             env.cpu.regs_mut()[0] = 1;
             return true;
         }
         // (G2) Gate B(showAccountManagerViewWithDelegate:)。
-        if LOGIN_ARMED.load(O) && class == "TMA_ASIHTTPRequest" && sel == "isNetworkReachable" {
+        if (LOGIN_ARMED.load(O) || (account_menu_mode() && MENU_REQUESTED.load(O)))
+            && class == "TMA_ASIHTTPRequest"
+            && sel == "isNetworkReachable"
+        {
             env.cpu.regs_mut()[0] = 1;
             return true;
         }
@@ -10140,6 +12146,17 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> bool {
         }
         // ===== 账号菜单模式 passport 代理(让 touchHLE 也弹原版账号菜单)=====
         if account_menu_mode() {
+            // [2026-10-05 官网账号中心] 「修改密码」「找回密码」「申请米米号」改到官网办:游戏内改密(passport 1002)
+            //   服务端拿不到明文,改了会让官网 / 2016 联机版 / HD 三处密码分叉,已停用;找回(1010)要靠 QQ 邮箱验证;
+            //   注册要凭注册口令。点这三个按钮不再打开原版子界面,只弹提示。
+            if class.starts_with("TMA") {
+                if let Some((title, text)) = account_menu_web_hint(sel) {
+                    log!("[MOLECHEAT] 账号菜单:{} → 提示去官网办理", sel);
+                    show_system_alert(env, title, text);
+                    env.cpu.regs_mut()[0] = 0;
+                    return true;
+                }
+            }
             // 玩家点"切换账号"= showAccountManagerViewWithDelegate:andUserID:,激活 passport 代理。
             // 只代理这之后的 passport;之前进村自动发的 autoLogin 不碰(它走会崩的静默登录分支)。
             if sel == "showAccountManagerViewWithDelegate:andUserID:" {
@@ -10147,9 +12164,141 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> bool {
                     log!("[MOLECHEAT] ★切换账号入口,激活 passport 代理");
                 }
             }
+            // (P0') [2026-10-05 伪原版登录] 记下原版表单的每个键值(r2=值,r3=键),代理时原样转发。宿主 msg_send 会改写
+            //      r0-r3,记完恢复快照再放行真方法。
+            if class == "TMA_ASIFormDataRequest" && sel == "setPostValue:forKey:" {
+                let saved = [
+                    env.cpu.regs()[0],
+                    env.cpu.regs()[1],
+                    env.cpu.regs()[2],
+                    env.cpu.regs()[3],
+                ];
+                let (val, key): (id, id) = (Ptr::from_bits(saved[2]), Ptr::from_bits(saved[3]));
+                if key != nil {
+                    let k = crate::frameworks::foundation::ns_string::to_rust_string(env, key).into_owned();
+                    let v = if val == nil {
+                        String::new()
+                    } else {
+                        let d = env.objc.register_host_selector("description".to_string(), &mut env.mem);
+                        let ds: id = msg_send(env, (val, d));
+                        if ds == nil {
+                            String::new()
+                        } else {
+                            crate::frameworks::foundation::ns_string::to_rust_string(env, ds).into_owned()
+                        }
+                    };
+                    let mut f = PASSPORT_FIELDS.lock().unwrap();
+                    if f.len() > 32 {
+                        f.remove(0); // 没被代理掉的旧请求(放行了真发送)不无限累积
+                    }
+                    match f.iter_mut().find(|(r, _)| *r == saved[0]) {
+                        Some((_, kv)) => {
+                            kv.retain(|(kk, _)| *kk != k);
+                            kv.push((k, v));
+                        }
+                        None => f.push((saved[0], vec![(k, v)])),
+                    }
+                }
+                env.cpu.regs_mut()[0..4].copy_from_slice(&saved);
+            }
+            // (P4) [2026-10-05 伪原版登录] requestFinish: 收尾(0x4b0156):回包带错误码时,原版在 keyWindow 子视图里找
+            //      UIAlertView,找不到才补弹「系统超时」框——本意是前面已弹过具体错误(如「密码错误」)就不再弹。touchHLE 的
+            //      弹框不在 keyWindow 子视图里,于是每次错误都多弹一个「服务器繁忙」。只拦 requestFinish: 内的这一处调用,
+            //      真正的超时(checkTimeout 发起)照常弹。
+            if class == "TMAHttpManager" && sel == "showSystemTimeoutErrorAlertViewBox" {
+                let lr = env.cpu.regs()[14] & !1;
+                if (0x4aebcc..0x4b036c).contains(&lr) {
+                    log!("[MOLECHEAT] 账号菜单模式:已弹过具体错误提示,略过 requestFinish: 收尾的系统超时框");
+                    return true;
+                }
+            }
+            // (P5) [2026-10-05] 账号菜单还没打开过时(用记住的账号直接进村),原版进村后会在后台发自动登录 1012;这时
+            //      代理没开(代理它会走静默登录的崩溃分支),请求打到早已不存在的淘米服务器,超时后弹淘米组件的
+            //      「请求超时,请稍后重试!」(TMALocalizable REQUEST_TIME_OUT)——玩家什么也没做却看到报错。
+            //      菜单没激活时不显示这一句;菜单里的请求都走代理,照常提示。
+            if class == "UIAlertView" && sel == "show" && !MENU_ACTIVE.load(O) {
+                let saved = [
+                    env.cpu.regs()[0],
+                    env.cpu.regs()[1],
+                    env.cpu.regs()[2],
+                    env.cpu.regs()[3],
+                ];
+                let this: id = Ptr::from_bits(saved[0]);
+                let msg_sel = island_sel(env, "message");
+                let m: id = msg_send(env, (this, msg_sel));
+                let text = if m == nil {
+                    String::new()
+                } else {
+                    crate::frameworks::foundation::ns_string::to_rust_string(env, m).into_owned()
+                };
+                env.cpu.regs_mut()[0..4].copy_from_slice(&saved);
+                if text == TMA_REQUEST_TIME_OUT {
+                    log!("[MOLECHEAT] 账号菜单模式:菜单未打开,后台自动登录的通行证请求超时,不弹「{}」", text);
+                    return true;
+                }
+            }
             // (P0) 抓 TMAHttpManager sendRequest: 的命令字(reqID),紧接着的 addOperation: 代理时据此构造 body。
             if class == "TMAHttpManager" && sel == "sendRequest:" {
                 PENDING_REQID.store(env.cpu.regs()[2], O);
+            }
+            // (K') [2026-10-05 伪原版登录] 钥匙串读写落到用户数据目录(见 KEYCHAIN_FILE)。
+            //      +passwordForService:account:(r2 服务名,r3 账号)→ 值或 nil;
+            //      +setPassword:forService:account:(r2 值,r3 服务名,账号在栈上 [sp])→ YES;
+            //      +deletePasswordForService:account:(r2 服务名,r3 账号)→ YES。服务名只有 "Taomee.sskeychain" 一个,按账号存。
+            if class == "TMA_SSKeychain"
+                && std::env::var("MOLE_REAL_KEYCHAIN").as_deref() != Ok("1")
+                && matches!(
+                    sel,
+                    "passwordForService:account:" | "setPassword:forService:account:" | "deletePasswordForService:account:"
+                )
+            {
+                let r = env.cpu.regs();
+                let (r2, r3, sp) = (r[2], r[3], r[13]);
+                let s_of = |env: &mut Environment, bits: u32| -> Option<String> {
+                    let o: id = Ptr::from_bits(bits);
+                    (o != nil).then(|| crate::frameworks::foundation::ns_string::to_rust_string(env, o).into_owned())
+                };
+                match sel {
+                    "passwordForService:account:" => {
+                        let acct = s_of(env, r3).unwrap_or_default();
+                        let v = keychain_with(|kc| kc.iter().find(|(a, _)| *a == acct).map(|(_, v)| v.clone()));
+                        env.cpu.regs_mut()[0] = match v {
+                            Some(v) => {
+                                let ns = crate::frameworks::foundation::ns_string::from_rust_string(env, v);
+                                autorelease(env, ns).to_bits()
+                            }
+                            None => 0,
+                        };
+                    }
+                    "setPassword:forService:account:" => {
+                        let acct_bits: u32 = env.mem.read(ConstPtr::<u32>::from_bits(sp));
+                        let (val, acct) = (s_of(env, r2).unwrap_or_default(), s_of(env, acct_bits).unwrap_or_default());
+                        // 原版存的是「密码@NickName:…@IconIdex:…」:同一个号改了密码(修改密码成功后原版重存)就同步到记住的账号。
+                        if let (Ok(uid), Some((ru, rp))) = (acct.parse::<u32>(), remembered_account()) {
+                            let pwd = val.split("@NickName:").next().unwrap_or("").split("@IconIdex:").next().unwrap_or("");
+                            let pwd = pwd.split("@showTag:").next().unwrap_or("");
+                            if uid == ru && !pwd.is_empty() && pwd != rp {
+                                remember_account(uid, pwd);
+                                LOGIN_PWD.with(|c| *c.borrow_mut() = Some(pwd.to_string()));
+                            }
+                        }
+                        keychain_with(|kc| {
+                            kc.retain(|(a, _)| *a != acct);
+                            kc.push((acct, val));
+                            keychain_save(kc);
+                        });
+                        env.cpu.regs_mut()[0] = 1;
+                    }
+                    _ => {
+                        let acct = s_of(env, r3).unwrap_or_default();
+                        keychain_with(|kc| {
+                            kc.retain(|(a, _)| *a != acct);
+                            keychain_save(kc);
+                        });
+                        env.cpu.regs_mut()[0] = 1;
+                    }
+                }
+                return true;
             }
             // (K) keychain 桩:TMA_SSKeychain 被 touchHLE fake 成 nil,登录成功路径拿 allAccounts(nil)
             //     当指针解引用 → null-page 崩。至少让 allAccounts 回【空数组】(非 nil)。
@@ -10231,10 +12380,34 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> bool {
             if class == "MainMenuScene"
                 && sel == "onTaomeeLoginViewDidUnloadWithUserID:password:returnCode:"
             {
-                let uid = env.cpu.regs()[2];
+                let saved = [
+                    env.cpu.regs()[0],
+                    env.cpu.regs()[1],
+                    env.cpu.regs()[2],
+                    env.cpu.regs()[3],
+                ];
+                let uid = saved[2];
                 if uid != 0 {
                     LOGIN_MIMI.store(uid, O);
-                    LOGIN_PWD.with(|c| *c.borrow_mut() = std::env::var("MOLE_PASSWORD").ok());
+                    // [2026-10-05 伪原版登录] 密码取原版回调的入参(玩家在账号菜单里输入的明文),游戏服登录包据此算哈希;
+                    //   登录成功的账号记住,下次启动直接用。
+                    let pw_ns: id = Ptr::from_bits(saved[3]);
+                    let pwd = if pw_ns == nil {
+                        String::new()
+                    } else {
+                        crate::frameworks::foundation::ns_string::to_rust_string(env, pw_ns).into_owned()
+                    };
+                    if !pwd.is_empty() || remembered_account().map(|(u, _)| u) != Some(uid) {
+                        remember_account(uid, &pwd);
+                    }
+                    // 空密码不覆盖已有的(我们自己补发回调时传的就是这里记下的密码,不能被空串冲掉)。
+                    let changed_uid = LOGIN_MIMI_PREV.swap(uid, O) != uid;
+                    if !pwd.is_empty() || changed_uid {
+                        LOGIN_PWD.with(|c| *c.borrow_mut() = Some(pwd));
+                    }
+                    MAP_SYNC_PATCH.store(true, O);
+                    CRACK_PATCHES_DIRTY.store(true, O);
+                    env.cpu.regs_mut()[0..4].copy_from_slice(&saved);
                     if !LOGIN_ARMED.swap(true, O) {
                         log!(
                             "[MOLECHEAT] 账号菜单模式:passport 登录成功 user_id={},武装 TCP 登录链",
@@ -10247,7 +12420,7 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> bool {
         }
         // establishConnection 开头 `if(self->isReachable_)` 读的是 IVAR(G1 只改了方法),
         // 进入前先 [self setIsReachable:YES] 置 ivar,否则直接 bail 不连。放行真方法。
-        if LOGIN_ARMED.load(O) && class == "NetworkManager" && sel == "establishConnection" {
+        if (LOGIN_ARMED.load(O) || (account_menu_mode() && MENU_REQUESTED.load(O))) && class == "NetworkManager" && sel == "establishConnection" {
             // [2026-09-16] F1-04 setIsReachable: 是宿主 msg_send,返回后 r0-r3 是被调方留下的值。现在只因
             //   -[NetworkManager setIsReachable:]@0xed30c 恰好是 `strb r2,[r0,r1]; bx lr` 才保住 r0(r1 已变成 180),
             //   真方法@0xe104c 开头 mov r8,r0 取 self。放行前恢复快照,不靠被调方的实现细节。
@@ -10368,12 +12541,11 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> bool {
             //(主菜单的摩尔标志是 placeholder 没登录入口,停标题反而点不动;走熟悉的进村→切换账号流程)。
             if !LOGIN_ARMED.load(O) && !LOGIN_FIRED.load(O) {
                 let n = LOGIN_BOOT_FRAMES.fetch_add(1, O);
-                if n >= 180 && !LOGIN_ARMED.swap(true, O) {
-                    LOGIN_MIMI.store(mimi, O);
-                    LOGIN_PWD.with(|c| *c.borrow_mut() = std::env::var("MOLE_PASSWORD").ok());
-                    // 在线模式开启庄园持久化补丁(NOP saveMapData 第4道闸),让活图能整包上传。
-                    MAP_SYNC_PATCH.store(true, O);
-                    CRACK_PATCHES_DIRTY.store(true, O);
+                // 账号菜单模式下(没有启动器指定的号)不在开机时自动登录:停在标题画面,玩家点「进入游戏」用记住的号登录,
+                // 点「切换账号」换号(见 onButtonPlaySelected: 钩子)。
+                let auto_boot = !account_menu_mode() || std::env::var_os("MOLE_MIMI").is_some();
+                if n >= 180 && mimi != 0 && auto_boot && !LOGIN_ARMED.load(O) {
+                    arm_online_login(mimi);
                     log!("[MOLECHEAT] 在线:启动后自动登录 米米号={}(开启 MapSync 持久化补丁)", mimi);
                 }
             }
@@ -10486,6 +12658,7 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> bool {
             {
                 let pend = PENDING_SHOW_LOGIN.swap(0, O);
                 if pend != 0 {
+                    MENU_REQUESTED.store(true, O);
                     let scene: id = Ptr::from_bits(pend);
                     if MAINMENU_SCENE.load(O) == pend
                         && env
@@ -10766,6 +12939,9 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> bool {
                 env.cpu.regs()[3],
             ];
             let self_id: id = Ptr::from_bits(env.cpu.regs()[0]);
+            // 仅 5.5.0 的 -[ApartmentView onButtonCallSelected:] 在 0x325fd4
+            // 发出的消息。此处 r11 是当前面板，别把计时器等其他调用方当成面板。
+            let apartment = (env.cpu.regs()[14] & !1 == 0x325fd8).then(|| env.cpu.regs()[11]);
             let new_v = env.cpu.regs()[2] as i32;
             let get_s = env
                 .objc
@@ -10788,6 +12964,22 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> bool {
                             .objc
                             .register_host_selector("addWorker:".to_string(), &mut env.mem);
                         let _: () = msg_send(env, (uid, add_s, new_v - old_v));
+                        // 即时雇用跳过原有倒计时结束时的刷新。按面板打开时的
+                        // 口径（0x326540）显示总人数和上限，派工不减少总人数。
+                        if let Some(bits) = apartment
+                            .and_then(|view| peek_ivar(env, view, 0xb077a0)) // workerInfo_
+                            .filter(|&bits| bits != 0)
+                        {
+                            let label: id = Ptr::from_bits(bits);
+                            let count: i32 = crate::msg![env; uid curTotalWorkersCount];
+                            let limit: i32 = crate::msg![env; nsd moleUpperLimit];
+                            let text = crate::frameworks::foundation::ns_string::from_rust_string(
+                                env,
+                                format!("{count}/{limit}"),
+                            );
+                            let _: () = crate::msg![env; label setString:text];
+                            release(env, text);
+                        }
                         log!(
                             "[MOLECHEAT] island: 公寓雇用 +{} 摩尔(即时本地出)",
                             new_v - old_v
@@ -10991,6 +13183,7 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> bool {
             ISLAND_LOADING.store(false, O);
             ISLAND_EXITING.store(false, O);
             ISLAND_QUEST4_SENT.store(false, O); // [I5-01] 每次进岛重新判一次任务 4
+            ISLAND_STORE_PURGE_PENDING.store(true, O); // [2026-12-13] 见 island_purge_village_store
             ISLAND_SCENE_MGR.store(env.cpu.regs()[0], O);
             // ★【已回滚】曾在此 load_island_shop_atlases 补加载 4 个建筑商店图集——实测它把黄金岛渲染搞坏成全绿场地。
             log!("[MOLECHEAT] island: >> loadNewScene (建 GameNewScene),ON_ISLAND=true");
@@ -11077,7 +13270,18 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> bool {
             //   栈上没有任何游戏方法体(island_flush 本来就在这里发大量 msg_send),是全文件发消息最安全的点;
             //   而 finish 会对正打开的 ApartmentView 发 detech(卸载面板 + 回调),在 setter 钩子里触发它等于
             //   在 onButtonCallSelected: 方法体中段把 self 拆了,后面还要读 self->itemmoney,窗口危险且可能重入。
+            // [2026-12-14] 节拍主体包一层自动释放池。本臂由运行循环 perform 相位直接调,外面没有池:这里调到的游戏方法
+            // (任务 4 补发里的查询、curVisibleArea 等)返回的自动释放对象没人回收,在岛上每秒漏 1 个 NSNumber + 1 个 NSString
+            // (dev objhist 实测 60 秒 NSNumber+62、NSString+61;半小时挂机对象数只增不减)。其它在这个相位发消息的地方
+            // (state1 布局注入、即时落盘)早就各自包了池。
+            let pool_cls = env.objc.get_known_class("NSAutoreleasePool", &mut env.mem);
+            let new_s = island_sel(env, "new");
+            let tick_pool: id = msg_send(env, (pool_cls, new_s));
             island_resend_quest4_action(env);
+            if ON_ISLAND.load(O) && !ISLAND_EXITING.load(O) && !ISLAND_LOADING.load(O) {
+                island_apply_min_zoom(env);
+                island_purge_village_store(env);
+            }
             if ON_ISLAND.load(O) && ISLAND_DIRTY.load(O) {
                 // [2026-09-24 第四轮 K3 I6-5] 上一轮有岛档写盘失败时,退避期(10 秒)过了才重试。
                 let due = ISLAND_LAST_FLUSH
@@ -11097,6 +13301,8 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> bool {
             {
                 island_show_block_prompt(env);
             }
+            let drain_s = island_sel(env, "drain");
+            let _: () = msg_send(env, (tick_pool, drain_s));
             if island_session_active() {
                 schedule_island_tick(env);
             } else {
@@ -11343,8 +13549,27 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> bool {
                 //   另解;此处只保【经营态】(mod,seqId 已就绪,覆盖默认岛 90001+ 的种子建筑)。
                 ("NetworkManager", "setModObjectToServer:") => {
                     let snap: id = Ptr::from_bits(env.cpu.regs()[2]);
+                    // onSaleItemSelected 扣款后立即回写新订单 (0x31f752)。
+                    // 工人还没到店，原版快照里的开始时间可能是零，也可能沿用
+                    // 上一笔的时间。仅给这次进货的快照记起点，避免重开提前售完。
+                    // 不改现场，工人到店及正常失活时仍由原版回写实际时间。
+                    if env.cpu.regs()[14] & !1 == 0x31f756
+                        && snap != nil
+                        && crate::mole_items::is_kind_of(env, snap, "TMMapDataShop")
+                    {
+                        island_set_double(env, snap, "setBeginTime:", now_cf_secs().floor());
+                    }
                     writeback_island_object(env, snap);
                     island_mark_dirty();
+                    // 收店回调在发完钱、经验和建设值后提交空订单。只跳过本批
+                    // 的合并等待，仍由主线程在回调返回后处理，保留写盘失败退避。
+                    #[cfg(any(target_os = "ios", feature = "cpu_interpreter"))]
+                    if env.cpu.regs()[14] & !1 == 0x320000
+                        && snap != nil
+                        && ISLAND_FLUSH_NOW_PENDING.load(O)
+                    {
+                        ISLAND_SHOP_COLLECTED.store(true, O);
+                    }
                     return true;
                 }
                 // [2026-09-06 审计修] 删除同理:不接管则 mapData 只增不删,拆掉/收纳掉的建筑下次
@@ -12209,6 +14434,28 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> bool {
     {
         ret_double(env, 0.0);
         return true;
+    }
+    // 主村出航时间为 0 时，原版 0x36104c 对修好的船直接放行，跳过了 0x3610c6 的领奖旗判断。
+    // 恢复旧岛档时船上可能仍有奖品，舵盘会盖住宝箱。只认 0x361844 按航线和人数匹配后的
+    // 实际奖品列表，空旗不能挡住出航。领完即走原方法，不改出航时间或冷却。
+    if sel == "checkIsSailingAlready"
+        && class == "DiscoveryShip"
+        && ON_ISLAND.load(O)
+        && !env.options.network_access
+    {
+        let ship = env.cpu.regs()[0];
+        if peek_ivar(env, ship, 0xb07c54) == Some(0) // lastSailingTime
+            && peek_ivar(env, ship, 0xb07c68) == Some(2) // shipState
+            && matches!(peek_ivar(env, ship, 0xb07c14), Some(flag) if flag != 0)
+            && peek_ivar(env, ship, 0xb07c6c) // showGiftsList_
+                .and_then(|p| {
+                    crate::frameworks::foundation::ns_array::host_array_len(env, id::from_bits(p))
+                })
+                .is_some_and(|count| count > 0)
+        {
+            env.cpu.regs_mut()[0] = 0;
+            return true;
+        }
     }
     // [2026-09-24 第四轮 K13 I4-04] 探险船三段时长(修船 5h / 出海 3h / 冷却 12h)接入「建筑瞬完成」「冷却归零」。
     //   根因:三段时长不是选择子,是 DiscoveryShip 自己的 ivar(u32):-[DiscoveryShip initWithTile:sprite:size:data:] 非 VIP 分支

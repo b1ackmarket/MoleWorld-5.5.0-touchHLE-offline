@@ -6,9 +6,6 @@
 use std::env;
 use std::path::Path;
 
-/*fn rerun_if_changed(path: &Path) {
-    println!("cargo:rerun-if-changed={}", path.to_str().unwrap());
-}*/
 fn link_search(path: &Path) {
     println!("cargo:rustc-link-search=native={}", path.to_str().unwrap());
 }
@@ -30,6 +27,9 @@ fn main() {
         let package_root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let workspace_root = package_root.join("../../..");
 
+        // 静态库在包目录外，修改音源等待逻辑也要触发 CMake 增量编译。
+        println!("cargo:rerun-if-changed=.");
+        println!("cargo:rerun-if-changed=../../../vendor/openal-soft/al/source.cpp");
         let mut build = cmake::Config::new(workspace_root.join("vendor/openal-soft"));
 
         // Prevent any out dir re-use for Android. For some reason, this causes
@@ -51,6 +51,8 @@ fn main() {
         build.define("ALSOFT_UTILS", "OFF");
         build.define("ALSOFT_NO_CONFIG_UTIL", "ON");
         build.define("ALSOFT_EXAMPLES", "OFF");
+        // 不编 sndio:它是硬链接进来的,没装 libsndio 的 Linux 电脑会打不开游戏。PulseAudio、ALSA 都是运行时再找,够用。
+        build.define("ALSOFT_BACKEND_SNDIO", "OFF");
 
         let openal_soft_out = build.build();
 
@@ -59,10 +61,6 @@ fn main() {
         link_search(&openal_soft_out.join("lib64"));
 
         // Some dependencies of OpenAL Soft.
-        if os.eq_ignore_ascii_case("linux") {
-            // OpenAL on Linux depends on sndio, needs to be dynamically linked
-            println!("cargo:rustc-link-lib=dylib=sndio");
-        }
         if os.eq_ignore_ascii_case("android") {
             println!("cargo:rustc-link-lib=dylib=OpenSLES");
         }
@@ -79,6 +77,4 @@ fn main() {
     } else {
         "openal"
     });
-    // rerun-if-changed seems to not work if pointed to a directory :(
-    //rerun_if_changed(&workspace_root.join("vendor/openal-soft"));
 }

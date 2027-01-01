@@ -471,7 +471,31 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (bool)becomeFirstResponder {
-    if env.objc.borrow::<UITextFieldHostObject>(this).editing {
+    // [2026-10-05] 切换输入框:UIKit 语义是新框成为第一响应者前,当前第一响应者先 resign。以前这里不 resign 旧框,
+    // 旧框的 editing 标记一直留着;之后再点旧框就因「已在编辑」直接返回 true、第一响应者却还是别的框——
+    // 一旦点过下面的框就再也点不回上面的框(淘米账号菜单的米米号框、旧密码框都中招)。
+    let current = env.framework_state.uikit.ui_responder.first_responder;
+    let editing = env.objc.borrow::<UITextFieldHostObject>(this).editing;
+    if current == this && editing {
+        // [2026-10-06 第九轮 R9-B1] 点正在编辑的输入框:UIKit 真机会重新显示键盘。安卓返回键 / iPad 收起键是系统直接
+        // SDL_StopTextInput,不经过这里,第一响应者和 editing 都还在;以前直接 return,键盘再也弹不出来,只能关面板重开。
+        // SDL_StartTextInput 每次都会 ShowScreenKeyboard,键盘已显示时是空操作;不重发键盘通知、不改第一响应者。
+        if !crate::window::mole_text_input_active() {
+            log!("[文本输入] 再点正在编辑的输入框,重新弹出键盘");
+        }
+        env.on_parent_stack_in_coroutine(|window, _| window.start_text_input());
+        return true;
+    }
+    if current != nil && current != this {
+        let resigned: bool = msg![env; current resignFirstResponder];
+        if !resigned {
+            return false;
+        }
+    }
+    if editing {
+        // 残留的编辑状态(以前被切走时没收尾):直接把焦点接回来。
+        env.framework_state.uikit.ui_responder.first_responder = this;
+        env.on_parent_stack_in_coroutine(|window, _| window.start_text_input());
         return true;
     }
 
@@ -942,6 +966,9 @@ pub fn handle_text(env: &mut Environment, text_field: id, text: String) {
         store_text(env, text_field, new_text);
         () = msg![env; text_field setNeedsDisplay];
         release(env, new_text);
+    } else {
+        // [2026-10-29 R11-H-7] 拒收后让安卓输入连接重新开始,免得之后删字多删一个真字(见 reset_text_input_connection)。
+        env.on_parent_stack_in_coroutine(|window, _| window.reset_text_input_connection());
     }
     release(env, curr_text);
     release(env, txt);
@@ -961,9 +988,16 @@ pub fn handle_backspace(env: &mut Environment, text_field: id) {
     }
     // 同 handle_text:委托回调可能换掉原文,先持有。
     retain(env, curr_text);
+    // 表情这类字在串里占两个码元,一次退格整个删掉;只删一个会剩半个,画成方块。
+    let last: u16 = msg![env; curr_text characterAtIndex:(len - 1)];
+    let count: NSUInteger = if len > 1 && (0xDC00..0xE000).contains(&last) {
+        2
+    } else {
+        1
+    };
     let range = NSRange {
-        location: len - 1,
-        length: 1,
+        location: len - count,
+        length: count,
     };
     let empty = ns_string::get_static_str(env, "");
 
@@ -980,7 +1014,7 @@ pub fn handle_backspace(env: &mut Environment, text_field: id) {
         || !responds
         || msg![env; delegate textField:text_field shouldChangeCharactersInRange:range replacementString:empty];
     if should {
-        let new_text: id = msg![env; curr_text substringToIndex:(len-1)];
+        let new_text: id = msg![env; curr_text substringToIndex:(len - count)];
         log_dbg!(
             "handle_backspace, new_text: {}",
             ns_string::to_rust_string(env, new_text)
@@ -988,7 +1022,8 @@ pub fn handle_backspace(env: &mut Environment, text_field: id) {
         // TODO: refactor this to proper update() method
         store_text(env, text_field, new_text);
         () = msg![env; text_field setNeedsDisplay];
-        release(env, new_text);
+        // substringToIndex: 返回的是自动释放对象,这里不能再放。多放一次,同一批里连删几个字(输入法一次清空拼音)之后
+        // 池子排空时,输入框里正用着的那串字就没了:再按回车、关面板会闪退,接着打字则前面的字全部消失。
     }
     release(env, curr_text);
 }

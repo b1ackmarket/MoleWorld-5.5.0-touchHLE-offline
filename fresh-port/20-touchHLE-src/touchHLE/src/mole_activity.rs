@@ -37,7 +37,7 @@
 //! 坏档先原样备份成 `.corrupt`(已存在加 `-<unix秒>`)再按默认值继续;备份失败则本会话不再覆盖原文件。
 //! [2026-09-16] F2-05 开发工具「时间旅行」偏移非 0 时只读写内存缓存、不落盘:重启回到现实,正式档不会被「未来日期」改写。
 //! [2026-09-16] X4-02 但补签、挖贝、刷新贝壳、脚印兑换、珍珠兑换的扣款与发物都由客户端本地完成、照常进主档,侧档不落盘就会在重启后
-//! 变成「扣了款、进度回滚」或「同一档位能再兑一次」。所以旅行期间在本地扣款之前拦下这些付费入口(见 block_paid_action_in_time_travel),
+//! 变成「扣了款、进度回滚」或「同一档位能再兑一次」。所以旅行期间在本地扣款之前拦下这些付费入口(见 block_activity_payment),
 //! 免费踩格、看翻月不拦。
 //!
 //! # 限时折扣 1049([补完 2026-09-15] F2-2)
@@ -63,6 +63,9 @@
 //! 岛上 -[HolidayVillageLayer onNewSceneGameDataCommandReceived:] 0x23e7c4(HUD、NewSceneAchievement checkConditions:0x1000、贝壳树 rescheduleTree)。
 //! 不伪造报文、不走 parseVipInfo(本地 VIP 三值由 mole_items 的 vip.dat 侧档负责);进村(0x19ca0)与假充值(0x117dcc)照原版入口补发;
 //! 修改器「强制 VIP」开着时跳过成就判定那一步(只刷新 HUD 与贝壳树)。见 vip_info_poll。
+
+pub(crate) mod haiwang;
+pub(crate) mod settlement;
 
 use crate::frameworks::foundation::ns_string;
 use crate::fs::GuestPath;
@@ -109,6 +112,13 @@ const CMD_DISCOUNT_LIST: u32 = 1049;
 /// [2026-09-16] E-03 1074 getDailyTaskListFromServerWithSceneId:(0x1cb5cc,0x1cb60e `movw r3, #0x432`)→
 /// parseDailyTaskListWithSceneId:pos:len:(0x1c0398)。请求体 1 字节:参数 1 → 0(主村)、10 → 1(黄金岛),其它参数不发包。
 const CMD_DAILY_TASK_LIST: u32 = 1074;
+/// [2026-10-06 第九轮 R9-D1] 1051 getLoginCountFromServer(0x1cb1b0,0x1cb1bc `movw r3, #0x41b`)→ parseLoginCount:pos:len:@0x1bfca8
+/// (只 getBytes 1 字节 → [GameData setLoginTimesCounter:]);onCommandReceived: tbh@0x22ed8 → 0x23620
+/// [[AchievementControl shareInstance] checkConditions:0x20](全二进制唯一触发「连续登录」成就判定的地方)。
+const CMD_LOGIN_COUNT: u32 = 1051;
+/// [2026-10-06 第九轮 R9-D1] 1050 getOnlineTimeFormServer(0x1cb194,0x1cb1a0 `movw r3, #0x41a`)→ parseOnlineTime:pos:len:@0x1bfc30
+/// (getBytes 4 字节 → setOnlineTimer:,单位秒);分发 0x235f2 checkConditions:0x10(累计在线成就)。
+const CMD_ONLINE_TIME: u32 = 1050;
 /// [2026-10-04 第八轮 R8-C2] 1138 -[NetworkManager getDivineDataList]@0x1cbe6c(sendPacket 0x472)→ parseDivineDataList:pos:len:@0x1c4d80。
 /// 回包:[u32 今天已用过免费(非 0=已用,0x1c4eb6 → setHasFreeDivinedToday:)][u32 组数] + 每组 [u32 轮次][u32 件数]
 /// + 件数×[u32 objectId][u32 num][u32 posibility]。轮次 1..=5 进 divineDataArray[轮次-1](0x1c5044 cmp/bls → 0x1c5062),
@@ -143,6 +153,13 @@ const DIVINE_POOL: [(u32, &[(u32, u32, u32)]); 6] = [
     (5, &[(16046, 1, 30), (16212, 1, 30), (16103, 1, 20), (14926, 1, 20)]),
     (10, &[(14926, 1, 100)]),
 ];
+
+// 续领只接受本地占卜奖池里实际存在的编号和数量组合。
+pub(crate) fn is_divine_reward(object: u32, count: u32) -> bool {
+    DIVINE_POOL.iter().any(|(round, entries)| {
+        *round <= 5 && entries.iter().any(|&(id, n, _)| (id, n) == (object, count))
+    })
+}
 
 /// 包尾 md5 用的 16 字节盐(guest 数据段 byte_B3AE64;与私服 mole-protocol::SALT 相同)。
 const SALT: [u8; 16] = [
@@ -181,6 +198,24 @@ const SITE_BULLETIN_CONNECTED: u32 = 0x3a8b8c;
 const SITE_SIGN_SHOW_REACHABLE: u32 = 0x397156;
 /// 同上 isConnected(LR 0x39717d)。
 const SITE_SIGN_SHOW_CONNECTED: u32 = 0x397178;
+/// [2026-10-07 第十一轮 R11-F-1] -[iMoleVillageAppDelegate applicationWillEnterForeground:]@0x1133c 的 isConnected
+/// (blx 0x1171c,LR 0x11721)。原版回前台时只有在线才 getServerTime(0x1174e)+ 按场景要当天的每日任务
+/// getDailyTaskListFromServerWithSceneId:(0x11780),这是跨天回来换日常列表的唯一入口;离线主村这道门恒假,
+/// 挂后台跨过零点回来日常任务还是昨天那组。放行后离线 getServerTime 发包空过,1074 由回环按当天应答。
+const SITE_FOREGROUND_DAILY_CONNECTED: u32 = 0x1171c;
+/// [2026-10-28] -[RewardBox processTouched]@0x39df58 惊吓盒子(物品 14905/14906)冷却到点后点击领奖 isReachable(LR 0x39e02b)。
+/// 原版两道门失败就在 0x39e172 直接返回:晶玉领不到、礼物标记一直挂着。门后整段是本地逻辑(calculateRewardId: 算奖励、
+/// GameData addCoupon:number: 入账、CouponAnimation、removeFlag、setCoolDownTime: 重置冷却),不发包,离线放行即照原版发奖。
+const SITE_REWARDBOX_REACHABLE: u32 = 0x39e026;
+/// 同上 isConnected(LR 0x39e04b)。
+const SITE_REWARDBOX_CONNECTED: u32 = 0x39e046;
+/// [2026-10-28] -[GameManager checkNetWorkOK]@0x1bf10 isReachable(LR 0x1bf43)。唯一调用方是 -[GameManager initGameData]
+/// @0x1bfc0(进村时),门过了才对 AchievementControl 做六组 checkConditions:(1/4/8/0x40/0x100/2)成就补判;离线恒假,
+/// 整段跳过,离线期间达成的成就要等别的触发点才解锁。两道门必须一起放:只放 isReachable 时 isConnected 失败会走
+/// 0x1bf70 disconnect + setState:2 + establishConnection 去重连。
+const SITE_GM_CHECKNET_REACHABLE: u32 = 0x1bf3e;
+/// 同上 isConnected(LR 0x1bf65)。
+const SITE_GM_CHECKNET_CONNECTED: u32 = 0x1bf60;
 /// -[SealExchangeLayer initData] isReachable(LR 0x39aac7)。
 const SITE_SEAL_INIT_REACHABLE: u32 = 0x39aac2;
 /// 同上 isConnected(LR 0x39aae5)。
@@ -209,6 +244,9 @@ const SLOT_ACL_HIDE_ACTIVITY: u32 = 0xb08074;
 /// -[CCNode tag]@0x2d466c 都是直接读这两个 ivar 的平凡取值方法(CCMenuItem/CCMenuItemSprite 未覆写),读 ivar 与发消息等价。
 const SLOT_CCNODE_VISIBLE: u32 = 0xb06ed4;
 const SLOT_CCNODE_TAG: u32 = 0xb06ed8;
+
+/// FireworkLayer.showFireWork，原版通过夜色检查后才置为 1。
+const SLOT_FIREWORK_PLAYING: u32 = 0xb086d0;
 
 // [补完 2026-09-15] F2-2 限时折扣选品用到的 ivar 槽。re.py 核对取值方法均为平凡 ivar 读:-[GameData storeBuildingsArray]@0x8c0b8 /
 // storeDecorationsArray@0x8c0c8、-[ObjectData objectId]@0x8dd30 / type@0x8dd80 / cost_gold@0x8dde0 / cost_vip_gold@0x8de00 /
@@ -319,6 +357,7 @@ pub fn wants(class: &str, sel: &str) -> bool {
         // [补完 2026-09-15] F2-2 回环喂 1049 时吞掉 GameManager 的推广弹窗分发;离线进村时补发 1049
         "GameManager" => sel == "onCommandReceived:" || sel == "startGame:",
         "UserInfoLayer" => sel == "checkActivityStatus",
+        "WrapperManager" => sel == "addVipGold:",
         "ActionCenterLayer" => sel == "changeActionLayer:",
         // [2026-09-16] X4-02 三个活动层除 checkNetWork 外,再加时间旅行期间要在本地扣款之前拦下的付费入口
         "DailySignLayer" => matches!(
@@ -335,9 +374,9 @@ pub fn wants(class: &str, sel: &str) -> bool {
         ),
         // [2026-10-04 第八轮 R8-C1] 海王贝奖励面板自己的网络检查(见 intercept 里的 checkNetWork 臂)
         "GetItemRewardFromHaiwangLayer" => sel == "checkNetWork",
-        "GameData" => sel == "isHighPriceRecycleTime" || sel == "hasFireworkGift",
-        // [2026-09-16] A1-01 春节烟花真正开播时才记当天额度
-        "FireworkLayer" => sel == "showFireWorkFullScreen",
+        "VillageMenuLayer" => sel == "activityGiftNum",
+        "EditMenuLayer" => sel == "onCancelActivityGift",
+        "GameData" => matches!(sel, "isHighPriceRecycleTime" | "hasFireworkGift" | "setHasGetGiftData:"),
         // [2026-09-24 第四轮 K6 N-D4-1] 岛上 VIP 在线奖励:离线时奖励表为空就不开空奖励板,改弹原版离线提示。
         //   OnlineTimeManager 不在 mole_cheats 的 CLASSES 里,靠这里 OR 进 intercept_wants,release 下才不会静默失效。
         "OnlineTimeManager" => sel == "showRewardLayer",
@@ -506,13 +545,21 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> Option<bool> 
                 log!("[ACTIVITY] 时间旅行中:珍珠兑换放置确认的网络门不放行 → 原版「需要联网才能领取奖励哦!」并删掉刚放下的奖励(不发 1221、不扣珍珠)");
                 return None;
             }
+            let level_reward = lr_is(env, SITE_ACTION_LEVEL_REACHABLE);
+            if level_reward {
+                // 冲级礼包先随贝壳保存人物，之后才发晶玉、标记已领。
+                // 等 takeLevelReward: 返回再保存地图，避免重开后漏发晶玉且还能重复领。
+                crate::mole_items::request_local_save_soon();
+            }
             if lr_is(env, SITE_UIL_REACHABLE)
-                || lr_is(env, SITE_ACTION_LEVEL_REACHABLE)
+                || level_reward
                 || lr_is(env, SITE_BULLETIN_REACHABLE)
                 || lr_is(env, SITE_SIGN_SHOW_REACHABLE)
                 || lr_is(env, SITE_SEAL_INIT_REACHABLE)
                 || lr_is(env, SITE_EDIT_SEABED_REACHABLE)
                 || lr_is(env, SITE_SEABED_INIT_REACHABLE)
+                || lr_is(env, SITE_REWARDBOX_REACHABLE)
+                || lr_is(env, SITE_GM_CHECKNET_REACHABLE)
             {
                 env.cpu.regs_mut()[0] = 1;
                 Some(true)
@@ -521,6 +568,11 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> Option<bool> 
             }
         }
         ("NetworkManager", "isConnected") => {
+            if lr_is(env, SITE_REWARDBOX_CONNECTED) {
+                log!("[ACTIVITY] 惊吓盒子领奖网络门:离线放行,照原版本地算奖励、加晶玉并重置冷却");
+            } else if lr_is(env, SITE_GM_CHECKNET_CONNECTED) {
+                log!("[ACTIVITY] 进村成就补判(initGameData → checkNetWorkOK):离线放行,照原版跑六组 checkConditions:");
+            }
             // [2026-09-16] X4-02 对称兜底(正常到不了:时间旅行中同一分支上面的 isReachable 门已先失败)。只读寄存器,没发消息。
             if lr_is(env, SITE_EDIT_SEABED_CONNECTED) && time_travel_active() {
                 return None;
@@ -534,9 +586,12 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> Option<bool> 
                 || lr_is(env, SITE_UIL_CONNECTED)
                 || lr_is(env, SITE_BULLETIN_CONNECTED)
                 || lr_is(env, SITE_SIGN_SHOW_CONNECTED)
+                || lr_is(env, SITE_FOREGROUND_DAILY_CONNECTED)
                 || lr_is(env, SITE_SEAL_INIT_CONNECTED)
                 || lr_is(env, SITE_EDIT_SEABED_CONNECTED)
                 || lr_is(env, SITE_SEABED_INIT_CONNECTED)
+                || lr_is(env, SITE_REWARDBOX_CONNECTED)
+                || lr_is(env, SITE_GM_CHECKNET_CONNECTED)
             {
                 env.cpu.regs_mut()[0] = 1;
                 Some(true)
@@ -560,10 +615,25 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> Option<bool> 
         //   真正的发奖(0x3fa5cc closeMainLayer → 0x3fa606 initActivityGiftNum:1 → 0x3fa626 onAddActivityGiftToMap:rewardId_ →
         //   0x3fa654 setIsGetDigHaiwangShellReward:1)整段走不到,奖励永久丢失。同上口径返回 YES,让原版自己关页、发活动礼包、进摆放。
         //   触摸回调不在帧栈上;只写 r0,不发消息。岛上与在线由 intercept 入口「只在离线主村生效」的总闸排除。
+        ("VillageMenuLayer", "activityGiftNum") | ("EditMenuLayer", "onCancelActivityGift") => {
+            haiwang::observe(env, class, sel);
+            None
+        }
         ("GetItemRewardFromHaiwangLayer", "checkNetWork") => {
             log!("[ACTIVITY] 海王贝奖励面板 checkNetWork:离线由回环代答,返回 YES,照原版关页并把奖励发到庄园");
             env.cpu.regs_mut()[0] = 1;
             Some(true)
+        }
+
+        // 刷新先经 WrapperManager 扣 3 贝壳，UserInfoData.addVipGold: 内部
+        // 当场保存人物，之后才发 1223。在这次写入前准备好五格，不推迟原版保存。
+        ("WrapperManager", "addVipGold:")
+            if lr_is(env, 0x2c250a) && env.cpu.regs()[2] as i32 == -3 =>
+        {
+            if env.settlement.charge_refresh() {
+                crate::mole_items::request_local_save_soon();
+            }
+            None
         }
 
         // ── [2026-09-16] X4-02 时间旅行期间,在客户端本地扣款/发物之前拦下活动中心的付费入口 ──
@@ -585,10 +655,16 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> Option<bool> 
         | ("SealExchangeLayer", "onChooseConfirm")
         | ("SeabedSeekingTreasureMainLayer", "onSureRefreshClick")
         | ("SeabedSeekingTreasureMainLayer", "onExchangeRewardClick:") => {
-            if !time_travel_active() {
+            if !time_travel_active() && !previous_trade_waiting(env) {
+                // 五格来自刚打开的寻宝页。若已无法读取对应活动档，不能继续扣费。
+                if sel == "onSureRefreshClick" && !env.settlement.check_refresh(&env.fs) {
+                    log!("[活动结算] 无法核对海贝记录，取消本次刷新");
+                    env.cpu.regs_mut()[0] = 0;
+                    return Some(true);
+                }
                 return None;
             }
-            // 确认框回调(onChooseUseVipGold / onChooseConfirm / onSureRefreshClick)只记日志不弹框,原因见 block_paid_action_in_time_travel。
+            // 确认框回调(onChooseUseVipGold / onChooseConfirm / onSureRefreshClick)只记日志不弹框,原因见 block_activity_payment。
             let (what, show_box) = match sel {
                 "onButtonPatchSign:" => ("补签", true),
                 "onChooseUseVipGold" => ("贝壳补签确认", false),
@@ -597,7 +673,7 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> Option<bool> 
                 "onSureRefreshClick" => ("刷新贝壳确认", false),
                 _ => ("珍珠兑换", true),
             };
-            block_paid_action_in_time_travel(env, what, show_box);
+            block_activity_payment(env, what, show_box);
             env.cpu.regs_mut()[0] = 0;
             Some(true)
         }
@@ -610,7 +686,7 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> Option<bool> 
             // - 7 转发 onExchangeRewardClick::由上面那条臂拦;tag>4 时原版不取贝壳也不扣费。
             // tag 是 -[CCNode tag]@0x2d466c 的平凡 ivar 读(CCMenuItemSpriteIndependent 只覆写了 selected/unselected/dealloc),
             // 直接读 ivar 不发消息;sender 为 nil 时原版 [nil tag]=0 走挖第 1 个贝壳,这里同样按 0 算。放行路径寄存器未动。
-            if !time_travel_active() {
+            if !time_travel_active() && !previous_trade_waiting(env) {
                 return None;
             }
             let sender: id = Ptr::from_bits(env.cpu.regs()[2]);
@@ -620,7 +696,7 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> Option<bool> 
                 6 => "刷新贝壳",
                 _ => return None,
             };
-            block_paid_action_in_time_travel(env, what, true);
+            block_activity_payment(env, what, true);
             env.cpu.regs_mut()[0] = 0;
             Some(true)
         }
@@ -770,6 +846,11 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> Option<bool> 
         }
 
         // ── F2-6 废品站高价回收(圣诞窗口) ──
+        ("GameData", "setHasGetGiftData:") => {
+            // 活动公告先登记已领，再发放晶玉。等这次回调完成，让两项一起进地图。
+            crate::mole_items::request_local_save_soon();
+            None
+        }
         ("GameData", "isHighPriceRecycleTime") => {
             // 复核结论:不要去写 ivar(changeStateTo:8 会清零,0xe1042),改拦 getter;四个读取点
             // (JunkShopLayer init / NpcPrompt / OscarDialogueLayer / GameManager onCommandReceived:)自然走原版分支。
@@ -793,25 +874,6 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> Option<bool> 
             // 不自造奖励,也不弹"看你的脚下,我们给你留下了神秘的礼物!"这种骗人的提示 → 离线恒返回 NO。
             env.cpu.regs_mut()[0] = 0;
             Some(true)
-        }
-        // ── [2026-09-16] A1-01 春节烟花:真开播才记当天额度 ──
-        ("FireworkLayer", "showFireWorkFullScreen") => {
-            // -[FireworkLayer showFireWorkFullScreen]@0x3e3198 全二进制只有 -[GameManager onCommandReceived:] 的 1112 臂(0x23ee2)调用,
-            // 离线只可能来自回环喂进去的 1112。以前在 1112 入队前就写 firework_day,场景没就绪、烟花没放出来也白扣一天;改到这里记。
-            // save_state 要发 dataWithBytes:length: / writeToFile:atomically:,放行真方法前恢复 r0-r3。
-            let saved = save_regs(env);
-            let today = local_date(env);
-            let mut st = load_state(env);
-            if st.firework_day != today.ymd() {
-                st.firework_day = today.ymd();
-                save_state(env, &st);
-            }
-            log!(
-                "[ACTIVITY] 春节烟花开播 showFireWorkFullScreen:记下今天({})已放过",
-                today.ymd()
-            );
-            restore_regs(env, saved);
-            None
         }
         _ => None,
     }
@@ -1036,7 +1098,20 @@ fn run_loopback(env: &mut Environment, nm: id) {
         write_ivar_u32(env, nm, SLOT_NM_DELEGATE_GAMEDATA, 0);
     }
     if fed_firework {
-        // 解析链已同步跑完 onCommandReceived:;真开播时 showFireWorkFullScreen 钩子已记下今天。
+        // showFireWorkFullScreen 在夜色关闭或白天会直接返回。原程序在
+        // 0x3e327a 才设置播放标志。等解析结束后重新取当前层，不跨回调持有对象。
+        let layer = firework_layer(env);
+        if read_ivar_u8(env, layer, SLOT_FIREWORK_PLAYING) == Some(1) {
+            let today = local_date(env).ymd();
+            let mut st = load_state_from_disk(env);
+            if st.firework_day != today {
+                st.firework_day = today;
+                save_state(env, &st);
+                log!("[ACTIVITY] 春节烟花开播，记录日期 {}", today);
+            }
+        } else {
+            log!("[ACTIVITY] 原程序未播放春节烟花，保留本日机会");
+        }
         FIREWORK_IN_FLIGHT.store(false, O);
     }
 }
@@ -1073,7 +1148,7 @@ fn feed_or_defer_firework(
         firework_slot_put(Some((pkt, tries, not_before)));
         return false;
     }
-    if firework_scene_ready(env) {
+    if firework_layer(env) != nil {
         log!(
             "[ACTIVITY] 春节烟花 cmd=1112:村庄场景已挂好 FireworkLayer(第 {} 次检查),喂包",
             tries + 1
@@ -1135,28 +1210,32 @@ fn firework_retry_due() -> bool {
 /// [2026-09-16] A1-01 与 -[GameManager onCommandReceived:] 1112 臂同一判据:[[SceneMannager sharedManager] curSceneId]==1,
 /// 且 [[[CCDirector sharedDirector] runningScene] getChildByTag:1] 存在并且是 FireworkLayer(宿主侧沿 isa 链判,等价 isKindOfClass:;
 /// InGameScene init 在 0x18722/0x18736 以 tag 1 挂 FireworkLayer)。加载阶段 tag 1 子节点可能是别的层,不能只判非空。
-fn firework_scene_ready(env: &mut Environment) -> bool {
+fn firework_layer(env: &mut Environment) -> id {
     let sm = singleton(env, "SceneMannager", "sharedManager");
     if sm == nil {
-        return false;
+        return nil;
     }
     let cur_sel = sel_named(env, "curSceneId");
     let cur: i32 = msg_send(env, (sm, cur_sel));
     if cur != 1 {
-        return false;
+        return nil;
     }
     let director = singleton(env, "CCDirector", "sharedDirector");
     if director == nil {
-        return false;
+        return nil;
     }
     let rs_sel = sel_named(env, "runningScene");
     let scene: id = msg_send(env, (director, rs_sel));
     if scene == nil {
-        return false;
+        return nil;
     }
     let gct = sel_named(env, "getChildByTag:");
     let child: id = msg_send(env, (scene, gct, 1i32));
-    crate::mole_items::is_kind_of(env, child, "FireworkLayer")
+    if crate::mole_items::is_kind_of(env, child, "FireworkLayer") {
+        child
+    } else {
+        nil
+    }
 }
 
 // ─────────────────────────────── 时间与节日 ───────────────────────────────
@@ -1335,6 +1414,7 @@ struct ActState {
     dug: u32,
     /// 海底寻宝:5 个贝壳 (pearlType, lastTimestamp[CFAbsoluteTime 秒])。
     shells: Vec<(u32, u32)>,
+    haiwang: Option<haiwang::Gift>,
     /// 节日烟花最近一次放的日期 yyyymmdd(每天最多一次)。
     firework_day: u32,
     /// [2026-09-16] E-03 主村每日任务选题所属日期 yyyymmdd(与客户端截止时间同一口径,见 daily_day_key)。
@@ -1347,6 +1427,9 @@ struct ActState {
     hv_daily_vals: Vec<u32>,
     /// [2026-10-04 第八轮 R8-C2] 占卜今天已经免费过的日期 yyyymmdd(北京时间日界,与 daily_day_key 同口径);1139 时记账,1138 回包据此给首字段。
     divine_free_day: u32,
+    /// [2026-10-07 第十一轮 R11-F-3] 其它月份的签到记录(最近用过的在前,最多 SIGN_HIST_MAX 个月):
+    /// (yyyymm, 签到位图, 补签次数, 全勤已领, 脚印兑换位)。见 sign_roll_month。
+    sign_hist: Vec<(u32, u32, u32, u32, u32)>,
 }
 
 impl Default for ActState {
@@ -1362,12 +1445,14 @@ impl Default for ActState {
             pearl: 0,
             dug: 0,
             shells: Vec::new(),
+            haiwang: None,
             firework_day: 0,
             daily_day: 0,
             daily_vals: Vec::new(),
             hv_daily_day: 0,
             hv_daily_vals: Vec::new(),
             divine_free_day: 0,
+            sign_hist: Vec::new(),
         }
     }
 }
@@ -1399,6 +1484,16 @@ impl ActState {
             join_u32(&self.hv_daily_vals),
             self.divine_free_day
         );
+        // [2026-10-07 第十一轮 R11-F-3] 其它月份的签到记录;旧版本读到不认识的行会忽略,前后兼容。
+        let hist: Vec<String> = self
+            .sign_hist
+            .iter()
+            .map(|(ym, days, patch, reward, exch)| format!("{ym}:{days}:{patch}:{reward}:{exch}"))
+            .collect();
+        body.push_str(&format!("sign_hist={}\n", hist.join(";")));
+        if let Some(gift) = &self.haiwang {
+            gift.append(&mut body);
+        }
         let sum = crate::mole_items::fnv1a(body.as_bytes());
         body.push_str(&format!("sum={:08x}\n", sum));
         body
@@ -1429,6 +1524,23 @@ impl ActState {
                 "hv_daily_day" => st.hv_daily_day = num().unwrap_or(0),
                 "hv_daily_vals" => st.hv_daily_vals = parse_u32_list(v),
                 "divine_free_day" => st.divine_free_day = num().unwrap_or(0),
+                "sign_hist" => {
+                    for item in v.split(';') {
+                        let f: Vec<u32> = item.split(':').filter_map(|x| x.trim().parse().ok()).collect();
+                        if let [ym, days, patch, reward, exch] = f[..] {
+                            if ym > 0 && st.sign_hist.len() < SIGN_HIST_MAX {
+                                st.sign_hist.push((
+                                    ym,
+                                    days & !1u32,
+                                    patch.min(31),
+                                    u32::from(reward != 0),
+                                    exch & 0xfff,
+                                ));
+                            }
+                        }
+                    }
+                }
+                "haiwang" => st.haiwang = haiwang::Gift::parse(v),
                 "shells" => {
                     let mut shells = Vec::new();
                     for item in v.split(';') {
@@ -1534,7 +1646,19 @@ const TIME_TRAVEL_PAID_BLOCKED_MSG: &str = "时间旅行中，补签、挖贝壳
 /// show_box=false 用于 MessageBox 按钮回调:原版 onSureRefreshClick 在回调里发现贝壳不足时也不当场弹框,而是置 isNoMuchVipGold
 /// 再 scheduleUpdate,延到 update: 里弹(0x2c24d2/0x2c24d6)。可见在回调栈里再弹框不可靠,所以只记日志;入口已拦,正常走不到回调。
 /// 只在菜单/按钮回调里调用(不在 drawScene/mainLoop 帧栈上);会改写 r0-r3,调用方吞掉调用并自写 r0。
-fn block_paid_action_in_time_travel(env: &mut Environment, what: &str, show_box: bool) {
+fn previous_trade_waiting(env: &Environment) -> bool {
+    env.settlement.current().is_some()
+        || matches!(env.haiwang, haiwang::Journal::Confirmed(_) | haiwang::Journal::Cleanup(_))
+}
+
+// 上一笔写盘未完成时，不能让原版在同一个人物档或地图里混入下一笔扣款。
+// 此处在原版扣款前，规则、退出等按钮不受影响。
+fn block_activity_payment(env: &mut Environment, what: &str, show_box: bool) {
+    if !time_travel_active() {
+        log!("[活动结算] 上一笔未写完，暂缓{}并重试保存", what);
+        crate::mole_items::request_local_save_soon();
+        return;
+    }
     log!(
         "[ACTIVITY] 时间旅行中(偏移 {} 秒):拦下「{}」——活动侧档此时只写内存,客户端本地扣款/发物却照常进主档,放行会在重启后变成扣了款、进度回滚或同一档位可再兑",
         crate::libc::time::time_offset_secs(),
@@ -1577,6 +1701,9 @@ fn load_state(env: &mut Environment) -> ActState {
 }
 
 fn load_state_from_disk(env: &mut Environment) -> ActState {
+    if let Some(state) = env.settlement.current() {
+        return state.clone();
+    }
     let path = state_path(env);
     if path == nil {
         return ActState::default();
@@ -1638,12 +1765,21 @@ fn backup_corrupt_state(env: &mut Environment, path: id, bytes: &[u8], why: &str
     }
 }
 
-fn save_state(env: &mut Environment, st: &ActState) {
+fn settle_with(env: &mut Environment, st: &ActState, account: settlement::Account) {
+    if time_travel_active() || ACT_SAVE_BLOCKED.load(O) {
+        save_state(env, st);
+        return;
+    }
+    env.settlement.stage(account, st);
+    crate::mole_items::request_local_save_soon();
+}
+
+fn save_state(env: &mut Environment, st: &ActState) -> bool {
     // [2026-09-16] F2-05 时间旅行中只写内存缓存。
     if time_travel_active() {
         TT_STATE.with(|c| *c.borrow_mut() = Some(st.clone()));
         log!("[ACTIVITY] 时间旅行中:{} 只写内存缓存,不落盘", STATE_FILE);
-        return;
+        return false;
     }
     // [2026-09-16] F2-06 坏档备份失败时,不拿内存里的默认值覆盖原文件(提示只打一次,签到/挖贝每次操作都会走到这里)。
     if ACT_SAVE_BLOCKED.load(O) {
@@ -1653,12 +1789,15 @@ fn save_state(env: &mut Environment, st: &ActState) {
                 STATE_FILE
             );
         }
-        return;
+        return false;
+    }
+    if env.settlement.update(st) || env.settlement.compact(&mut env.fs).is_err() {
+        return false;
     }
     let path = state_path(env);
     if path == nil {
         log!("[ACTIVITY] 存档失败:拿不到 {} 的路径", STATE_FILE);
-        return;
+        return false;
     }
     let text = st.serialize();
     let bytes = text.as_bytes();
@@ -1672,11 +1811,12 @@ fn save_state(env: &mut Environment, st: &ActState) {
     env.mem.free(ptr.cast());
     if data == nil {
         log!("[ACTIVITY] 存档失败:NSData 创建失败");
-        return;
+        return false;
     }
     let w = sel_named(env, "writeToFile:atomically:");
     let ok: bool = msg_send(env, (data, w, path, true));
     log!("[ACTIVITY] 存盘 {}(ok={})", STATE_FILE, ok);
+    ok
 }
 
 // ═════════════════════════════════════════════ 业务 ═════════════════════════════════════════════
@@ -1847,7 +1987,9 @@ fn loopback_accepts(cmd: u32) -> bool {
         | CMD_SEABED_REFRESH
         | CMD_DAILY_TASK_LIST
         | CMD_DIVINE_LIST
-        | CMD_FREE_DIVINE_TAG => true,
+        | CMD_FREE_DIVINE_TAG
+        | CMD_LOGIN_COUNT
+        | CMD_ONLINE_TIME => true,
         _ => false,
     }
 }
@@ -1910,7 +2052,7 @@ fn answer_request(env: &mut Environment, nm: id, cmd: u32, req: &[u8]) {
                 return;
             }
             // [2026-09-16] A1-01 不再在这里写 firework_day:回包要等村庄场景挂好 FireworkLayer 才喂(feed_or_defer_firework),
-            //   真开播时由 (FireworkLayer, showFireWorkFullScreen) 钩子记账;没放出来就不扣当天额度。
+            //   解析后核实原版播放标志再记账，没放出来就不扣当天额度。
             // parseFireworkFlag@0x1c2258 只读 1 字节,同时写 showFirework 与 hasFireworkGift。
             enqueue_reply(env, nm, cmd, vec![1u8]);
         }
@@ -1943,11 +2085,12 @@ fn answer_request(env: &mut Environment, nm: id, cmd: u32, req: &[u8]) {
             enqueue_reply(env, nm, cmd, encode_seabed_info(&st));
         }
         CMD_SEABED_REFRESH => {
-            // 客户端已在 onSureRefreshClick@0x2c250a 本地扣了 3 贝壳(addVipGold:-3),这里重新生成 5 个贝壳。
+            // 本地扣款时已经抽过一次。只对没有经过这处扣款的原有请求保留原逻辑。
             let mut st = load_state(env);
-            let dug = st.dug;
-            st.shells = (0..5).map(|_| (roll_shell_type(dug), 0u32)).collect();
-            save_state(env, &st);
+            if !env.settlement.take_refresh() {
+                refresh_shells(&mut st);
+                save_state(env, &st);
+            }
             let mut b = Vec::new();
             put_u32(&mut b, 5);
             for (i, (t, ts)) in st.shells.iter().enumerate() {
@@ -1981,6 +2124,20 @@ fn answer_request(env: &mut Environment, nm: id, cmd: u32, req: &[u8]) {
                     );
                 }
             }
+        }
+        // [2026-10-06 第九轮 R9-D1] 连续登录 1051 / 累计在线 1050:按离线侧档回包(数值与 GameData loginTimesCounter /
+        //   onlineTimer 两个 getter 的离线拦截同源),由原版 onCommandReceived: 自己发 checkConditions:0x20 / 0x10 判成就,
+        //   currentGameMode 门、已解锁去重、发奖与存档都走原版。连续天数只在本地日期 == 上次 + 1 时加 1(on_enter_village),
+        //   同一天重复进村不变,刷不出来。
+        CMD_LOGIN_COUNT => {
+            let streak = crate::mole_items::offline_login_streak(env);
+            log!("[ACTIVITY] 连续登录 1051 回包 {} 天", streak);
+            enqueue_reply(env, nm, cmd, vec![streak.min(255) as u8]);
+        }
+        CMD_ONLINE_TIME => {
+            let secs = crate::mole_items::offline_online_time(env);
+            log!("[ACTIVITY] 在线时长 1050 回包 {} 秒", secs);
+            enqueue_reply(env, nm, cmd, secs.to_le_bytes().to_vec());
         }
         // [2026-10-04 第八轮 R8-C2] 占卜奖池 1138:照 parseDivineDataList 逐字段编码(奖池见 DIVINE_POOL,移植者自拟)。
         CMD_DIVINE_LIST => {
@@ -2103,21 +2260,54 @@ fn encode_activity_center() -> Vec<u8> {
 
 /// 跨月:签到位图、补签次数、全勤奖清零(脚印保留,文案 DAILY_SIGN_EXCHANGE_DESC_ONE「脚印可以累计到下月」);
 /// 兑换记录也按月清零。返回是否有改动。
+/// [2026-10-07 第十一轮 R11-F-3] 按月份保留的签到记录最多几个月(最近用过的优先)。
+const SIGN_HIST_MAX: usize = 4;
+
+/// 换到 ym 这个月的签到/兑换记录。
+/// [2026-10-07 第十一轮 R11-F-3] 以前只要月份不相等就清零并落盘,不分往前还是往后:系统日期改到别的月再改回来
+/// (或设备时钟被重置)、每次都重启游戏,本月已踩的格子、补签次数、全勤和脚印兑换记录都被抹掉;原版这些记录在服务器、
+/// 按服务器时间翻月,设备时间改动不会让它们回退。现在照「服务器按月保存」:离开的月份存进 sign_hist,
+/// 切到 sign_hist 里有的月份就恢复,没有才从零开始;脚印总数照旧跨月累计。
 fn sign_roll_month(st: &mut ActState, ym: u32) -> bool {
-    let mut changed = false;
+    if st.sign_month == ym && st.exch_month == ym {
+        return false;
+    }
+    fn upsert(hist: &mut Vec<(u32, u32, u32, u32, u32)>, ym: u32, f: impl FnOnce(&mut (u32, u32, u32, u32, u32))) {
+        let mut rec = match hist.iter().position(|r| r.0 == ym) {
+            Some(i) => hist.remove(i),
+            None => (ym, 0, 0, 0, 0),
+        };
+        f(&mut rec);
+        hist.insert(0, rec);
+    }
+    if st.sign_month != 0 && st.sign_month != ym {
+        let (days, patch, reward) = (st.sign_days, st.sign_patch, st.sign_reward);
+        upsert(&mut st.sign_hist, st.sign_month, |r| {
+            r.1 = days;
+            r.2 = patch;
+            r.3 = reward;
+        });
+    }
+    if st.exch_month != 0 && st.exch_month != ym {
+        let exch = st.exch_mask;
+        upsert(&mut st.sign_hist, st.exch_month, |r| r.4 = exch);
+    }
+    let restored = match st.sign_hist.iter().position(|r| r.0 == ym) {
+        Some(i) => st.sign_hist.remove(i),
+        None => (ym, 0, 0, 0, 0),
+    };
     if st.sign_month != ym {
         st.sign_month = ym;
-        st.sign_days = 0;
-        st.sign_patch = 0;
-        st.sign_reward = 0;
-        changed = true;
+        st.sign_days = restored.1;
+        st.sign_patch = restored.2;
+        st.sign_reward = restored.3;
     }
     if st.exch_month != ym {
         st.exch_month = ym;
-        st.exch_mask = 0;
-        changed = true;
+        st.exch_mask = restored.4;
     }
-    changed
+    st.sign_hist.truncate(SIGN_HIST_MAX);
+    true
 }
 
 /// 1117 body = 12 字节(parseDailySignDaysInfo@0x1c4080 逐字节核实):
@@ -2163,7 +2353,12 @@ fn sign_day(env: &mut Environment, day: u32, is_patch: bool) {
     if is_patch {
         st.sign_patch = st.sign_patch.saturating_add(1);
     }
-    save_state(env, &st);
+    // 付费补签的扣款由原版先在人物数据里完成。免费签到只改活动档。
+    if is_patch {
+        settle_with(env, &st, settlement::Account::Player);
+    } else {
+        save_state(env, &st);
+    }
     log!(
         "[ACTIVITY] 签到记账 cmd=1116 day={} patch={} 脚印={} 本月补签={}",
         day,
@@ -2223,26 +2418,40 @@ fn encode_sign_exchange_list() -> Vec<u8> {
     b
 }
 
-/// 拦 -[NetworkManager getFoodsExchangeToSure:](1120,r2 = foodPrintExchangeIndex,1 起;
-/// 0x266600/0x4f806 都要求 >=1 才发)。原版扣脚印在服务器侧,这里在旁路档扣并记兑换位。
+/// 拦 -[NetworkManager getFoodsExchangeToSure:](1120)。r2 是【0 起】的兑换项下标:三处发包
+/// 0x26662a / 0x4f830 / 0x53654 都是 `subs r2, r0, #1`,即 foodPrintExchangeIndex(= 菜单 tag + 1,
+/// 0x39c70a)减 1;0x266600/0x4f806 要求 foodPrintExchangeIndex >= 1 才发。与 1119 回包的兑换位
+/// (parseIsExchangedInfo 0x1c4288:第 i 位 ↔ 第 i 项,0 起)一致。
+/// [2026-10-06 第十轮 R10-C2] 这里曾按 1 起处理:兑第 1 项发的 0 被当成越界忽略(不扣脚印、不记已兑,
+/// 同月可无限白拿),其余各项扣的、记的都是上一项。现按 0 起。
+/// 原版扣脚印在服务器侧,这里在旁路档扣并记兑换位。本月该项已兑过时按已处理应答、不再扣:兑换菜单
+/// 0x39bf58~0x39bf74 用 hasExchangedItemDataFix 禁用已兑项,玩家不能在同月重新发起同一项,同一位的
+/// 重复 1120 只会来自 onCancelExchange 0x53660 / onButtonOkSelected: 0x4f83c 带着旧下标的重发。
 fn sign_exchange_confirm(env: &mut Environment, index: u32) {
     let today = local_date(env);
     let mut st = load_state(env);
     sign_roll_month(&mut st, today.ym());
     let idx = index as usize;
-    if idx == 0 || idx > SIGN_EXCHANGE_TABLE.len() {
+    if idx >= SIGN_EXCHANGE_TABLE.len() {
         log!("[ACTIVITY] 脚印兑换忽略:index={} 超出本地兑换表", index);
         save_state(env, &st);
         return;
     }
-    let (cost, item, num) = SIGN_EXCHANGE_TABLE[idx - 1];
-    let bit = 1u32 << (idx - 1);
+    let (cost, item, num) = SIGN_EXCHANGE_TABLE[idx];
+    let bit = 1u32 << idx;
     if st.exch_mask & bit != 0 {
-        log!("[ACTIVITY] 脚印兑换提示:第 {} 项本月已兑过,仍按客户端请求扣脚印", index);
+        log!(
+            "[ACTIVITY] 脚印兑换:第 {} 项(index={})本月已兑过,按已处理应答,不再扣脚印",
+            idx + 1,
+            index
+        );
+        save_state(env, &st);
+        return;
     }
     st.sign_foot = st.sign_foot.saturating_sub(cost);
     st.exch_mask |= bit;
-    save_state(env, &st);
+    // 脚印和已兑标记随原版晶玉所在的地图一并提交。
+    settle_with(env, &st, settlement::Account::Map);
     log!(
         "[ACTIVITY] 脚印兑换 cmd=1120 index={} 物品={}×{} 花费={} 剩余脚印={}",
         index,
@@ -2334,14 +2543,21 @@ fn seabed_ensure_shells(st: &mut ActState) -> bool {
     if st.shells.len() == 5 {
         return false;
     }
+    refresh_shells(st);
+    true
+}
+
+fn refresh_shells(st: &mut ActState) {
     let dug = st.dug;
     st.shells = (0..5).map(|_| (roll_shell_type(dug), 0u32)).collect();
-    true
 }
 
 /// 1219 body(parseSeabedSeekingTreasureActivityInfo@0x1ca98c 核实):
 /// [flag][珍珠数][n] + n×[pearlPos][pearlType][lastTimestamp] + [bDigShellPlayers][bExchangeReward]。
 /// pearlPos 按 1..5(onDigShellClick: 发 1220 时传的是 tag+1,0x2c1d02)。
+/// [2026-10-07 第十一轮 R11-F-2] kCFAbsoluteTimeIntervalSince1970:2001-01-01 的 Unix 秒。
+const CF_EPOCH_UNIX_SECS: u32 = 978_307_200;
+
 fn encode_seabed_info(st: &ActState) -> Vec<u8> {
     let mut b = Vec::new();
     put_u32(&mut b, 1); // 活动进行中
@@ -2350,7 +2566,16 @@ fn encode_seabed_info(st: &ActState) -> Vec<u8> {
     for (i, (t, ts)) in st.shells.iter().enumerate() {
         put_u32(&mut b, i as u32 + 1);
         put_u32(&mut b, *t);
-        put_u32(&mut b, *ts);
+        // [2026-10-07 第十一轮 R11-F-2] 「上次挖掘时间」按 Unix 秒下发:-[SeabedSeekingTreasureMainLayer displayUI]
+        // 在 0x2c1214 无条件减 kCFAbsoluteTimeIntervalSince1970(978307200)再与当前时间比 300 秒冷却。以前存发的是
+        // 2001 纪元秒,减成负数后截成 0,关掉页面再打开冷却全没了。旧档里存的 2001 纪元值(1000 < ts < 978307200)
+        // 在这里换算;0 = 刷新后无冷却,照旧。
+        let ts = if *ts > 1000 && *ts < CF_EPOCH_UNIX_SECS {
+            ts + CF_EPOCH_UNIX_SECS
+        } else {
+            *ts
+        };
+        put_u32(&mut b, ts);
     }
     put_u32(&mut b, u32::from(st.dug > 0));
     put_u32(&mut b, 0);
@@ -2373,9 +2598,31 @@ fn seabed_dig(env: &mut Environment, nm: id, pos: u32, shell_type: u32) {
     st.dug = st.dug.saturating_add(1);
     let new_type = roll_shell_type(st.dug);
     let idx = (pos.clamp(1, 5) - 1) as usize;
-    // 挖过的贝壳换成新类型并记下挖掘时间(CFAbsoluteTime 纪元),重开层时 displayUI 据此算 5 分钟冷却。
-    st.shells[idx] = (new_type, now_cf_u32());
-    save_state(env, &st);
+    // 挖过的贝壳换成新类型并记下挖掘时间(Unix 秒,见 encode_seabed_info:客户端会先减掉 1970→2001 的差值),
+    // 重开层时 displayUI 据此算 5 分钟冷却。
+    st.shells[idx] = (new_type, now_cf_u32().saturating_add(CF_EPOCH_UNIX_SECS));
+    if shell_type == 4 && !time_travel_active() {
+        if let Some(object) = haiwang::drawn(env, nm) {
+            log!("[海王贝] 记录已抽中的物件 {}", object);
+            st.haiwang = Some(haiwang::Gift::new(object));
+        } else {
+            log!("[海王贝] 未读到原版奖品，不另行抽取");
+        }
+    }
+    // 普通贝扣款在人物档，晶玉扣料在地图。海王贝仍由原来的待领记录处理，
+    // 仅在活动档确实保存后启用待领保护，以免阻塞整座村庄的保存。
+    let account = match shell_type {
+        1 => Some(settlement::Account::Player),
+        2 | 3 => Some(settlement::Account::Map),
+        _ => None,
+    };
+    if let Some(account) = account {
+        settle_with(env, &st, account);
+    } else if save_state(env, &st) && shell_type == 4 {
+        if let Some(gift) = &st.haiwang {
+            env.haiwang = haiwang::Journal::Holding(gift.object);
+        }
+    }
     log!(
         "[ACTIVITY] 海底寻宝挖贝 pos={} type={} 珍珠+{} → {} 新贝壳类型={}",
         pos,
@@ -2405,7 +2652,8 @@ fn seabed_exchange(env: &mut Environment, nm: id, cost: u32) {
         );
     }
     st.pearl = st.pearl.saturating_sub(cost);
-    save_state(env, &st);
+    // 只有勾选放置才会到这里。以这次实际保存的地图为扣款依据。
+    settle_with(env, &st, settlement::Account::Map);
     log!(
         "[ACTIVITY] 海底寻宝兑换 cmd=1221 花费珍珠={} 剩余={}",
         cost,
@@ -2825,6 +3073,13 @@ fn island_discount_apply(env: &mut Environment) {
 /// [2026-10-03] 只由运行循环受理点调用(startGame: 臂只置标志,见 startgame_resend_poll),不在 startGame: 的调用栈上,不碰寄存器。
 ///   三个发包方法照常走原版入口,在 sendPacket:commandId: 臂被截下,同一受理点紧接着算应答,回包下一轮喂。
 fn startgame_resend_offline(env: &mut Environment, nm: id) {
+    // [2026-10-06 第九轮 R9-D1] 原版 isConnected 门内 0x19aa8 [nm getLoginCountFromServer]、0x19ac2 [nm getOnlineTimeFormServer]
+    //   (排在公告 1058 之前;两者之间原版还有一次 sleep,离线无意义不照抄)。两方法体只有 sendPacket:nil commandId:,
+    //   被回环截下,回包里的连续天数/在线秒数由原版分发去判「衷心感谢」「超感动」成就。
+    let get_login = sel_named(env, "getLoginCountFromServer");
+    let _: () = msg_send(env, (nm, get_login));
+    let get_online = sel_named(env, "getOnlineTimeFormServer");
+    let _: () = msg_send(env, (nm, get_online));
     let gd = singleton(env, "GameData", "sharedInstance");
     if gd != nil {
         let set_flag = sel_named(env, "setIsUserSelectedNoticeBoardMenu:");
@@ -3696,7 +3951,7 @@ fn online_reward_board_would_be_empty(env: &mut Environment, otm: id) -> bool {
 /// [2026-09-24 第四轮 K6 N-D4-1] 弹游戏自带的离线提示:文案 [[NSBundle mainBundle] localizedStringForKey:@"ACTION_CENTER_NETWARNING" value:@"" table:nil]
 /// (「该功能需要联网才能使用哦!」,原版 -[UserInfoLayer onButtonActionFunctionsSelected:] 0x5a55a 等 37 处同一文案),
 /// 框 `[[MessageBox sharedInstance] showWithTarget:nil selector:0 title:nil message:msg type:6 vipgold:0]`(type 6 只有「确定」,关框无回调)。
-/// mole_cheats 的 game_localized_string / show_game_message_box 是私有的,这里照抄同一调用序列(本文件 block_paid_action_in_time_travel 同理):
+/// mole_cheats 的 game_localized_string / show_game_message_box 是私有的,这里照抄同一调用序列(本文件 block_activity_payment 同理):
 /// 签名 v32@0:4@8:12@16@20i24i28,宿主 msg_send 只实现到「接收者+选择子+5 个参数」,type(低 32 位)与 vipgold(高 32 位,恒 0)
 /// 合成一个 u64 落到 sp+8/sp+0xc,与分开传逐字节相同。返回是否真的发出了弹框消息。只在按钮回调栈上调用,会改写 r0-r3。
 fn show_offline_net_warning_box(env: &mut Environment) -> bool {
@@ -3751,6 +4006,50 @@ mod offline_server_tests {
             // 一局只扣 1 张券或 1 贝壳却能连开五轮,奖池里放贝壳就能无限刷贝壳。
             assert!(items.iter().all(|x| x.0 != 704), "轮次 {} 含贝壳", round);
         }
+    }
+
+    #[test]
+    fn sign_month_records_survive_clock_back_and_forth() {
+        // [2026-10-07 第十一轮 R11-F-3] 改到别的月再改回来,本月签到/补签/全勤/兑换记录不丢;往未来月份走一趟也能回来。
+        let mut st = ActState::default();
+        assert!(sign_roll_month(&mut st, 202610));
+        st.sign_days = 0b1110;
+        st.sign_patch = 1;
+        st.sign_reward = 1;
+        st.exch_mask = 0b11;
+        assert!(!sign_roll_month(&mut st, 202610));
+        assert!(sign_roll_month(&mut st, 203001));
+        assert_eq!((st.sign_days, st.sign_patch, st.sign_reward, st.exch_mask), (0, 0, 0, 0));
+        st.sign_days = 0b100;
+        assert!(sign_roll_month(&mut st, 202610));
+        assert_eq!((st.sign_days, st.sign_patch, st.sign_reward, st.exch_mask), (0b1110, 1, 1, 0b11));
+        assert!(sign_roll_month(&mut st, 203001));
+        assert_eq!(st.sign_days, 0b100);
+        // 存档往返后记录还在
+        let back = ActState::parse_checked(st.serialize().as_bytes()).unwrap();
+        assert_eq!(back.sign_hist, st.sign_hist);
+        let mut back = back;
+        assert!(sign_roll_month(&mut back, 202610));
+        assert_eq!((back.sign_days, back.exch_mask), (0b1110, 0b11));
+        // 只保留最近用过的几个月
+        for ym in 202001..202001 + 10 {
+            sign_roll_month(&mut back, ym);
+        }
+        assert!(back.sign_hist.len() <= SIGN_HIST_MAX);
+    }
+
+    #[test]
+    fn seabed_timestamp_sent_as_unix_seconds() {
+        // [2026-10-07 第十一轮 R11-F-2] 客户端会减 978307200:新存的是 Unix 秒原样下发,旧档的 2001 纪元值换算,0 不变。
+        let mut st = ActState::default();
+        st.shells = vec![(1, 0), (2, 800_000_000), (3, 1_790_000_000), (1, 5), (2, 0)];
+        let b = encode_seabed_info(&st);
+        let word = |i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+        // [1][pearl][5] 之后每个贝壳 3 个字:[序号][类型][时间]
+        assert_eq!(word(3 + 2), 0);
+        assert_eq!(word(3 + 5), 800_000_000 + CF_EPOCH_UNIX_SECS);
+        assert_eq!(word(3 + 8), 1_790_000_000);
+        assert_eq!(word(3 + 11), 5);
     }
 
     #[test]

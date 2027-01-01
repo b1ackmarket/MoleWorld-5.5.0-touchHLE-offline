@@ -90,6 +90,18 @@ pub struct ObjC {
     /// Type information isn't part of the `objc_msgSend` ABI, so an alternative
     /// channel is needed.
     message_type_info: Option<(std::any::TypeId, &'static str)>,
+
+    /// 消息派发缓存,见 [messages::MessageCache]。
+    message_cache: messages::MessageCache,
+
+    /// 宽屏布局和触摸共用的选择子，随当前游戏环境一起释放。
+    pub(crate) ui43_sels: Option<crate::mole_cheats::Ui43Sels>,
+    // 宽屏底图检查。只记当前运行环境中上一次子节点的类及其判断结果。
+    pub(crate) ui43_last_sprite_class: Option<(Class, bool)>,
+
+    /// Objects whose `dealloc` is currently running, and whether their memory
+    /// should be freed once it returns. See [ObjC::begin_dealloc].
+    deallocating: Vec<(id, bool)>,
 }
 
 impl ObjC {
@@ -101,7 +113,35 @@ impl ObjC {
             sync_mutexes: FxHashMap::default(),
             initializer_threads: FxHashMap::default(),
             message_type_info: None,
+            message_cache: Default::default(),
+            ui43_sels: None,
+            ui43_last_sprite_class: None,
+            deallocating: Vec::new(),
         }
+    }
+
+    /// [2026-11-07 第十九轮] 诊断用:当前登记在对象表里的(带宿主对象的)guest 对象个数。
+    /// 无头测试(`dev objs`)据此衡量触摸事件对象是否泄漏,比进程常驻内存准(后者受系统内存压缩影响)。
+    pub fn object_count(&self) -> usize {
+        self.objects.len()
+    }
+    /// [2026-12-14] 诊断:对象表里所有对象的地址(dev objhist 用,找出两次调用之间新出现的对象)。
+    pub fn object_ids(&self) -> Vec<id> {
+        self.objects.keys().copied().collect()
+    }
+    /// [2026-12-14] 诊断:按类名统计对象表(dev objhist 用,找泄漏的是哪一类对象)。
+    pub fn object_class_histogram(&self, mem: &crate::mem::Mem) -> std::collections::HashMap<String, usize> {
+        let mut h = std::collections::HashMap::new();
+        for &obj in self.objects.keys() {
+            let name = if self.classes.values().any(|&c| c == obj) {
+                "(类对象)".to_string()
+            } else {
+                let isa = Self::read_isa(obj, mem);
+                self.try_get_class_name(isa).unwrap_or("?").to_string()
+            };
+            *h.entry(name).or_insert(0) += 1;
+        }
+        h
     }
 }
 

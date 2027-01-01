@@ -209,11 +209,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())release {
     log_dbg!("[{:?} release]", this);
     if env.objc.decrement_refcount(this) {
+        env.objc.begin_dealloc(this);
         () = msg![env; this dealloc];
+        env.objc.end_dealloc(this, &mut env.mem);
     }
 }
 - (id)autorelease {
-    () = msg_class![env; NSAutoreleasePool addObject:this];
+    super::ns_autorelease_pool::add_to_current_pool(env, this);
     this
 }
 

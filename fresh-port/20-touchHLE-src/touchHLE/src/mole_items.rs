@@ -24,6 +24,8 @@
 //! 让 mole_cheats 后续的同名钩子(强制 VIP、离岛落盘等)照常执行——若返回 Some(false) 会把它们短路掉。
 //! 发过宿主 msg_send 的分支在返回前一律恢复 r0-r3。
 
+pub(crate) mod divine;
+
 use crate::frameworks::foundation::ns_string;
 use crate::fs::GuestPathBuf;
 use crate::objc::{id, msg_send, nil, release, SEL};
@@ -939,6 +941,32 @@ fn online_flush(s: &mut Side) {
     s.last_flush = Some(now);
 }
 
+// 读取成就和运行循环共用同一轮五分钟节流。主村以外也计时，后台没有起点。
+fn flush_online_if_due(s: &mut Side) -> bool {
+    if s.anchor.is_none() || s.last_flush.is_some_and(|t| t.elapsed().as_secs() < 300) {
+        return false;
+    }
+    online_flush(s);
+    true
+}
+
+#[test]
+fn online_checkpoint_counts_only_active_time_once() {
+    use std::time::Duration;
+    let mut s = Side::new();
+    s.online_ms = 123;
+    let earlier = Instant::now() - Duration::from_secs(301);
+    s.last_flush = Some(earlier);
+    assert!(!flush_online_if_due(&mut s));
+    assert_eq!(s.online_ms, 123);
+    s.anchor = Some(earlier);
+    assert!(flush_online_if_due(&mut s));
+    let saved = s.online_ms;
+    assert!(saved >= 301_123);
+    assert!(!flush_online_if_due(&mut s));
+    assert_eq!(s.online_ms, saved);
+}
+
 fn online_total_secs(s: &Side) -> u64 {
     let extra = s
         .anchor
@@ -951,14 +979,46 @@ fn online_total_secs(s: &Side) -> u64 {
 // 连续登录 / 累计在线(F5-3 / F9-5)
 // ============================================================================
 
+/// 把今天记进登录日/连续天数,有变化返回 true。时间旅行期间不记(理由见 on_enter_village)。
+/// 规则:同一本地日重复记不变;昨天记过 → 连续天数 +1;断档或首次 → 1;宿主时钟回拨 → 保持原记录。
+fn note_login_day(s: &mut Side) -> bool {
+    if crate::libc::time::time_offset_secs() != 0 {
+        return false;
+    }
+    let today = local_day_index();
+    let before = (s.last_day, s.streak);
+    if s.last_day != today {
+        if s.last_day > 0 && today == s.last_day + 1 {
+            s.streak = s.streak.saturating_add(1);
+            s.last_day = today;
+        } else if s.last_day > 0 && today < s.last_day {
+            // 宿主时钟回拨:不清零也不累加
+        } else {
+            s.streak = 1;
+            s.last_day = today;
+        }
+    } else if s.streak == 0 {
+        s.streak = 1;
+    }
+    (s.last_day, s.streak) != before
+}
+
+/// 没有重新进村时的补记(切回来接着玩、挂机跨过 0 点):只认正好隔一天。差两天以上多半是玩家拨了系统时间(有人这样刷节日隐藏物品),
+/// 照 note_login_day 归 1 会冲掉攒下的连续天数,还要等真实日期追上才继续数;真断档的留给下次进村判。
+fn note_next_login_day(s: &mut Side) -> bool {
+    s.last_day > 0 && local_day_index() == s.last_day + 1 && note_login_day(s)
+}
+
 /// -[GameManager startGame:]@0x19164 前置。离线专属,只动宿主状态,不发消息。
 /// [复核修 2026-09-15] R5-3:原来挂的是 -[GameManager startGame]@0x1914c,它只是转调 [self startGame:0](0x1915e)。
 /// 进村入口有三处:-[LoadingLayer loadTarget] targetScene==4 分支发 startGame(0x12ee2e)、
 /// -[SceneMannager loadMainVillageScene] 发 startGame(0x241092)、以及 loadTarget 先 reset 各任务系统再
 /// loadFromLocal 的分支【直接】发 startGame:1(0x12f0e6)——最后这条完全绕过 startGame,
 /// 当天不记登录日、在线计时也不开始。改挂 startGame:,三处入口都经过它且每次进村只触发一次。
-/// 规则:同一本地日重复进村不变;昨天进过 → 连续天数 +1;断档或首次 → 1;宿主时钟回拨 → 保持原记录。
+/// 天数规则见 note_login_day。
 fn on_enter_village(env: &mut Environment) {
+    divine::enter(env);
+    env.haiwang.enter(&mut env.fs);
     side_ensure_loaded(env);
     // [2026-09-16] F2-05 时间旅行隔离:开发工具「时间旅行」的偏移只在内存里(重启回到现实),期间把「未来」的本地日写进 last_day,
     //   会让连续登录冻结到现实日期追上为止;往前拨超过 1 天还会把 streak 直接打回 1。
@@ -982,33 +1042,15 @@ fn on_enter_village(env: &mut Environment) {
         );
         return;
     }
-    let today = local_day_index();
     let (changed, streak, secs) = {
         let mut s = side();
-        let before = (s.last_day, s.streak);
-        if s.last_day != today {
-            if s.last_day > 0 && today == s.last_day + 1 {
-                s.streak = s.streak.saturating_add(1);
-                s.last_day = today;
-            } else if s.last_day > 0 && today < s.last_day {
-                // 宿主时钟回拨:不清零也不累加
-            } else {
-                s.streak = 1;
-                s.last_day = today;
-            }
-        } else if s.streak == 0 {
-            s.streak = 1;
-        }
+        let changed = note_login_day(&mut s);
         s.village_entered = true;
         if s.anchor.is_none() {
             s.anchor = Some(Instant::now());
         }
         online_flush(&mut s);
-        (
-            (s.last_day, s.streak) != before,
-            s.streak,
-            online_total_secs(&s),
-        )
+        (changed, s.streak, online_total_secs(&s))
     };
     side_save(env);
     if changed {
@@ -1037,18 +1079,56 @@ fn stats_getter(env: &mut Environment, sel: &str) -> Option<bool> {
         } else {
             s.streak
         };
-        let due = s.anchor.is_some()
-            && s.last_flush.map_or(true, |t| t.elapsed().as_secs() >= 300);
-        if due {
-            online_flush(&mut s);
-        }
-        (v, due)
+        (v, flush_online_if_due(&mut s))
     };
     if need_save {
         side_save(env);
     }
     env.cpu.regs_mut()[0] = value;
     Some(true)
+}
+
+/// 已经报给成就系统的完整秒数不能在重开时倒退。相同秒数不重复写入。
+fn reported_online_time(s: &mut Side) -> (u32, bool) {
+    let secs = online_total_secs(s);
+    let changed = secs > s.online_ms / 1000;
+    if changed {
+        online_flush(s);
+    }
+    ((s.online_ms / 1000).min(u32::MAX as u64) as u32, changed)
+}
+
+/// 登录天数在进村时已经保存，1051 只读计数。
+pub(crate) fn offline_login_streak(env: &mut Environment) -> u32 {
+    side_ensure_loaded(env);
+    side().streak
+}
+
+/// 1050 只在已有整秒增量时保存，不向逐帧读取或绘制路径添加写盘。
+pub(crate) fn offline_online_time(env: &mut Environment) -> u32 {
+    side_ensure_loaded(env);
+    if crate::libc::time::time_offset_secs() != 0 {
+        return online_total_secs(&side()).min(u32::MAX as u64) as u32;
+    }
+    let (secs, changed) = reported_online_time(&mut side());
+    if changed {
+        side_save(env);
+    }
+    secs
+}
+
+#[test]
+fn reported_seconds_survive_reopen_without_counting_twice() {
+    use std::time::Duration;
+    let mut s = Side::new();
+    s.online_ms = 2_795_737;
+    s.anchor = Some(Instant::now() - Duration::from_millis(5500));
+    let (secs, changed) = reported_online_time(&mut s);
+    assert!(changed && secs >= 2801);
+    let mut reopened = Side::new();
+    reopened.online_ms = s.online_ms;
+    assert_eq!(reported_online_time(&mut reopened), (secs, false));
+    assert_eq!(reported_online_time(&mut reopened), (secs, false));
 }
 
 /// 应用切后台/退出:在线计时暂停并落盘;回前台:进过村才恢复计时。只做宿主状态,不发消息。
@@ -1060,6 +1140,10 @@ fn app_lifecycle(env: &mut Environment, sel: &str) -> Option<bool> {
         "applicationWillResignActive:" | "applicationWillTerminate:" => {
             {
                 let mut s = side();
+                // 隔天切回来接着玩、挂机跨过 0 点都不经过 startGame:,离开时补记当天,否则连续天数会断。
+                if s.village_entered {
+                    note_next_login_day(&mut s);
+                }
                 online_flush(&mut s);
                 s.anchor = None;
             }
@@ -1715,11 +1799,34 @@ fn give_goods_inner(env: &mut Environment, item: u32, count: u32) -> Result<Stri
     Ok(format!("已放入仓库:{} ×{}(打开仓库取出摆放)", name, count))
 }
 
+/// [2026-10-08 第十三轮] 建造商店(主村与黄金岛共用 NewStyleStoreMainLayer 单例)是否开着。
+/// 单例缓存在静态变量 0xb40ff4(+sharedInstance@0x3ae4e0);关闭走 -[NewStyleStoreMainLayer detach]@0x3afb78
+/// removeFromParentAndCleanup:,所以「开着」= 单例存在且有父节点。不存在就不调 +sharedInstance,免得凭空建一个。
+/// 开商店不改 gameMode(仍为 1),而原版 -[Porter attachObjectWithHouseLevel:data:] 的 isLogicLayersOpen 检查也不含商店
+/// (商店只能从「建造」按钮进,那个按钮先问过 isLogicLayersOpen),原版买东西时先 detach 关商店再摆放。
+/// 修改器绕过了这一步:商店开着时发物品/召唤,摆放会把 HUD 连同商店一起隐藏,但商店菜单仍在触摸分发器里按下即吞,
+/// 之后摆放的建筑拖不动、✓ 点不到、地图也拖不动,只能重启。调用方须在运行循环上下文(可以发消息)。
+pub fn store_open(env: &mut Environment) -> bool {
+    let store: u32 = env.mem.read(crate::mem::ConstPtr::<u32>::from_bits(0xb40ff4));
+    if store == 0 {
+        return false;
+    }
+    let saved = save_regs(env);
+    let parent_s = sel_of(env, "parent");
+    let parent: id = msg_send(env, (id::from_bits(store), parent_s));
+    restore_regs(env, saved);
+    parent != nil
+}
+
 /// 把物品 id 直接放到当前场景地图上(主村/黄金岛各走原版放置路径)。
-/// 不在可放置状态(gameMode≠1、菜单层为 nil)时返回 Err 文案。内部自己快照/恢复 r0-r3。
+/// 不在可放置状态(gameMode≠1、菜单层为 nil、商店开着)时返回 Err 文案。内部自己快照/恢复 r0-r3。
 pub fn place_item(env: &mut Environment, id: u32) -> Result<String, String> {
     if env.options.network_access {
         return Err("在线模式不提供直接放置(以私服数据为准)".to_string());
+    }
+    if store_open(env) {
+        log!("[MOLEITEMS] 拒绝放置 {}:建造商店开着", id);
+        return Err("建造商店开着:请先关闭商店再放置".to_string());
     }
     let saved = save_regs(env);
     let result = place_item_route(env, id);
@@ -1754,6 +1861,21 @@ fn place_item_route(env: &mut Environment, id: u32) -> Result<String, String> {
     }
 }
 
+/// [2026-12-24 第二十轮] 升级、枯萎提示、任务等弹层开着时不放。-[Porter attachObjectWithHouseLevel:data:]@0x298bc 这时拒绝上手,
+/// 而 -[EditMenuLayer attachWithTarget:…]@0x4caf0(岛上 0x268908)只在模式 9 时改回 1:东西没出来,模式 15 却一直留着,
+/// 之后建造、好友、邮件、种子列表全点不开,要重启。
+fn refuse_if_popup_open(env: &mut Environment) -> Result<(), String> {
+    let wm = shared(env, "WrapperManager", "sharedManager");
+    if wm != nil {
+        let s = sel_of(env, "isLogicLayersOpen");
+        let open: u8 = msg_send(env, (wm, s));
+        if open != 0 {
+            return Err("游戏里还开着弹窗:请先关掉再放置".to_string());
+        }
+    }
+    Ok(())
+}
+
 /// 主村:走原版奖励放置入口 -[VillageMenuLayer onAddIceCreamRewardToMap:(int)]@0x6606c
 /// (即 [[WrapperManager sharedManager] onAddIceCreamRewardToMap:]@0x265bb8 在 curSceneId==1 时转发的目标):
 /// `[GameManager setGameMode:15]` → 写 cuObjectId_(+236)=ID → `addNewObject2Map:ID gift:YES`。
@@ -1778,6 +1900,49 @@ fn place_item_main(env: &mut Environment, item: u32) -> Result<String, String> {
             "庄园正处于其它操作状态(gameMode={}),请先关闭商店/退出编辑再放置",
             mode
         ));
+    }
+    refuse_if_popup_open(env)?;
+    // [2026-10-06 第十轮 R10-C2] 原版放下 gameMode 15 的奖励物时(-[EditMenuLayer onButtonOkSelected:]
+    // 0x4f586~0x4f6b4)先看 GameData 这十个活动兑换标志,任一为真就当作「活动兑换领奖」去连服务器确认,
+    // 离线 isConnected 为假 → 0x509a8 报错并 onCancelExchange 取消放置(还会重发一次兑换确认)。
+    // 修改器走的也是 gameMode 15,所以标志没清时先拦下并说明,不去碰原版标志——能清它们的只有
+    // resetObjectInfoUnaddedInMap(好友村回家、重新开始)和重启游戏。
+    let gd = shared(env, "GameData", "sharedInstance");
+    if gd != nil {
+        let mut pending: Option<&str> = None;
+        for (getter, positive_only) in [
+            ("iceCreamExchangeIndex", true),
+            ("foodPrintExchangeIndex", true),
+            ("selectedTotoroGiftData", false),
+            ("getShrekReward", false),
+            ("getAnniversaryReward", false),
+            ("getAutumnFinalReward", false),
+            ("getHalloweenReward", false),
+            ("aliceRewardCost", true),
+            ("getXmasActivityReward", true),
+            ("getPopularItemReward", false),
+        ] {
+            let sel = sel_of(env, getter);
+            let v: i32 = msg_send(env, (gd, sel));
+            let set = if positive_only {
+                v > 0
+            } else if getter == "selectedTotoroGiftData" {
+                v != 0
+            } else {
+                (v & 0xff) != 0
+            };
+            if set {
+                pending = Some(getter);
+                break;
+            }
+        }
+        if let Some(getter) = pending {
+            log!("[MOLEITEMS] 主村放置拦下:活动兑换标志 {} 未清,原版放置会去连服务器确认而失败", getter);
+            return Err(
+                "刚做过活动兑换,原版要联网确认才能放下这件物品:去好友村逛一圈回家或重启游戏后再放置"
+                    .to_string(),
+            );
+        }
     }
     let od = object_data(env, false, item);
     if od == nil {
@@ -1813,6 +1978,7 @@ fn place_item_island(env: &mut Environment, item: u32) -> Result<String, String>
             mode
         ));
     }
+    refuse_if_popup_open(env)?;
     let cs = sel_of(env, "curScene");
     let scene: id = msg_send(env, (ngm, cs));
     if scene == nil {
@@ -1865,8 +2031,17 @@ pub fn wants(class: &str, sel: &str) -> bool {
         "NewStyleStoreItemsView" => sel == "loadObjectsDataByType:",
         "AvatarLayer" => sel == "checkRequiredID:",
         "GameData" => sel == "onlineTimer" || sel == "loginTimesCounter",
+        "GameSettings" => sel == "allowNotification:",
         // [复核修 2026-09-15] R5-3:startGame → startGame:(startGame 自己转调 startGame:,另有入口直发 startGame:1)。
         "GameManager" => sel == "startGame:",
+        "Building" => sel == "onMiniGameFinished",
+        "GameRoomState" => sel == "showOutXP",
+        "Farm" => sel == "showOutGoldXP:",
+        "Quest" => sel == "rewardXP:potato:",
+        "DailyQuest" => sel == "rewardXP:gold:",
+        "VillageMenuLayer" => matches!(sel, "isDivineGoodsArrayEmpty" | "setDivineRewardsList:"),
+        "DivineGame" => matches!(sel, "showRewardOnTheCrystal:" | "exitGame"),
+        "WrapperManager" => sel == "addInvisibleReward:num:",
         "UserVIPInfoData" => matches!(
             sel,
             "vipLevelWithNewType"
@@ -1877,6 +2052,7 @@ pub fn wants(class: &str, sel: &str) -> bool {
                 | "setVipValueOfNextLevel:"
                 | "reset"
         ),
+        "CommonEffectController" => sel == "resetSecondsInToday",
         "iMoleVillageAppDelegate" => matches!(
             sel,
             "applicationWillResignActive:"
@@ -1890,6 +2066,12 @@ pub fn wants(class: &str, sel: &str) -> bool {
 /// 前置拦截。None = 不归本模块管(或只做了旁路副作用,交给后续钩子/真方法);Some(true) = 已吞掉调用(r0 已写好);
 /// Some(false) = 做完副作用后放行真方法(发过宿主 msg_send 的分支已恢复 r0-r3)。
 pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> Option<bool> {
+    if matches!(class, "DivineGame" | "VillageMenuLayer" | "WrapperManager")
+        && wants(class, sel)
+        && !env.options.network_access
+    {
+        divine::observe(env, class, sel);
+    }
     match class {
         "NewStyleStoreItemsView" if sel == "loadObjectsDataByType:" => store_hook(env),
         // F5-8:250_0 头像 40-46 的 requireid 6009 么么公主的别墅 / 6010 花艺工作室锁。
@@ -1904,9 +2086,45 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> Option<bool> 
             }
         }
         "GameData" if sel == "onlineTimer" || sel == "loginTimesCounter" => stats_getter(env, sel),
+        // 失活回调在 0x1080c 检查第 3 类通知，随后会经 Quest 提前建出村庄。
+        // 离线首次进村前没有任务需要提醒，先别让旧尺寸的村庄挡住标题页重排。
+        // 只跳过这一次查询，不改通知设置。进过村后即使返回标题也照原版处理。
+        "GameSettings" if sel == "allowNotification:"
+            && env.cpu.regs()[2] == 3
+            && !env.options.network_access
+            && !side().village_entered =>
+        {
+            env.cpu.regs_mut()[0] = 0;
+            Some(true)
+        }
+        // 占卜屋在确认放下、发放数值、放弃当前奖品之后都会检查剩余奖品。
+        // 下一件可能马上进入摆放模式，给本次请求单独做标记。
+        // 主村小游戏建筑有两条独立的领奖路径。直接收取时，processAffactFunction
+        // 先切换图标，再调 showOutXP 发经验和摩尔豆，返回后才写收取时间。
+        // 和小游戏结算一样，等回调跑完，在下一次主线程安全点一起存人物和地图。
+        // 主村日常领奖只在 saveQuestResults 里存了地图。人物经验和豆也要随
+        // 领奖进度保存，否则重开后任务已交却拿不到奖励。黄金岛仍由岛上路径保存。
+        // 收菜先存日常任务进度，Farm.showOutGoldXP: 才发作物收入。
+        // 等这一轮结算收尾再存人物和地块，同轮的多次回调合并为一次请求。
+        // 主线任务确认领奖时，Quest.rewardXP:potato: 发放经验后没有立即存档。
+        // 等 postFinish 返回，再一起保存任务进度和人物，避免退出后重弹领奖框。
+        "Building" | "GameRoomState" | "VillageMenuLayer" | "DailyQuest" | "Farm" | "Quest"
+            if wants(class, sel) && sel != "setDivineRewardsList:" =>
+        {
+            if !env.options.network_access && !crate::mole_cheats::island_session_active() {
+                if class == "VillageMenuLayer" && PERIODIC_SAVE_ON.load(Ordering::Relaxed) {
+                    DIVINE_SAVE_PENDING.store(true, Ordering::Relaxed);
+                }
+                request_local_save_soon();
+            }
+            None
+        }
         "GameManager" if sel == "startGame:" => {
             if !env.options.network_access {
                 on_enter_village(env);
+                // [2026-10-06 第九轮 R9-C1b] 对应原版每次进村重新排 60 秒定时器(0x198be);只写原子量。
+                PERIODIC_SAVE_NEXT_MS.store(process_ms() + PERIODIC_SAVE_INTERVAL_MS, Ordering::Relaxed);
+                PERIODIC_SAVE_ON.store(true, Ordering::Relaxed);
             }
             // [2026-10-03] 负数摩尔豆检查:在线离线都排,只写一个原子(见 NEG_GOLD_CHECK_PENDING)。
             NEG_GOLD_CHECK_PENDING.store(true, Ordering::Relaxed);
@@ -1914,6 +2132,18 @@ pub fn intercept(env: &mut Environment, class: &str, sel: &str) -> Option<bool> 
         }
         "UserVIPInfoData" => vip_hook(env, sel),
         "iMoleVillageAppDelegate" => app_lifecycle(env, sel),
+        // [2026-12-24 第二十轮] 回前台、电脑睡醒重新对钟时,原版只换房子贴图、萤火虫和音乐,盖住全村的夜色要等跨过半点
+        // (-[CommonEffectController innerupdate4DayNight:] 0x321f7e)才重算。修改器切过昼夜以后两边就对不上,最长半小时。
+        // 把它记着的半点(hourInToday_,槽 0xb07750)作废,一秒内由它自己算回来。
+        "CommonEffectController" if sel == "resetSecondsInToday" => {
+            let controller = env.cpu.regs()[0];
+            if controller != 0 {
+                let offset = crate::mole_dev::ivar_offset(env, 0xb07750, 12);
+                let hour = crate::mem::MutPtr::<f32>::from_bits(controller + offset);
+                env.mem.write(hour, -1.0f32);
+            }
+            None
+        }
         _ => None,
     }
 }
@@ -1944,6 +2174,54 @@ static FIRST_CHARGE_NEXT_TRY_MS: AtomicU64 = AtomicU64::new(0);
 static RECHARGE_UNLOCK_PENDING: AtomicBool = AtomicBool::new(false);
 static RECHARGE_UNLOCK_NEXT_TRY_MS: AtomicU64 = AtomicU64::new(0);
 
+/// [2026-10-06 第九轮 R9-C1b] 离线补原版联网时每 60 秒一次的本地定时落盘。原版 -[GameManager startGame:] 0x198be..0x198ce
+/// 排 scheduleSelector:sendGameData2Server: interval:60.0;-[GameManager sendGameData2Server:]@0x20f00 过了各门槛后
+/// sendInfoToServer → -[GameData encodeLocalMapData]@0x85300 先 saveUserInfoData(0x85340)、saveMapData(0x85352) 再组包上传。
+/// 离线卡在 0x20f7c 的 isReachable 门,这套每分钟的本地落盘整段没了,异常退出(崩溃、被系统杀)时丢失窗口比联网长。
+/// 这里只补「本地落盘」那一半:进村(startGame: 臂,离线)置 ON 并把下次时刻排到 60 秒后,运行循环受理点到点后
+/// 照原版门槛逐项判,满足就按原版顺序调两个存档方法;不组包、不上传。原版 sendGameData2Server: 是 CCScheduler 回调
+/// (帧栈上),所以不在帧里做,只在受理点做。
+static PERIODIC_SAVE_ON: AtomicBool = AtomicBool::new(false);
+static PERIODIC_SAVE_NEXT_MS: AtomicU64 = AtomicU64::new(0);
+static DIVINE_SAVE_PENDING: AtomicBool = AtomicBool::new(false);
+static PERIODIC_SAVE_COUNT: AtomicU64 = AtomicU64::new(0);
+const PERIODIC_SAVE_INTERVAL_MS: u64 = 60_000;
+
+/// [2026-12-24 第二十轮] 让定时落盘在下一次运行循环受理点就做(门槛照旧逐项判)。安卓失去焦点时调用:从最近任务里划掉、
+/// 被系统回收之前总会先失去焦点,而切后台的原版存档要等 onStop 之后才跑,刚种下不到一分钟的菜可能赶不上。
+pub fn request_local_save_soon() {
+    if PERIODIC_SAVE_ON.load(Ordering::Relaxed) {
+        PERIODIC_SAVE_NEXT_MS.store(0, Ordering::Relaxed);
+    }
+}
+
+// 续领仅在主村地图加载完成、没有其他弹窗或正在摆放的物件时启动。
+pub(crate) fn reward_ui(env: &mut Environment) -> Option<id> {
+    use crate::msg;
+    if env.options.network_access
+        || crate::mole_cheats::island_session_active()
+        || scene_and_mode(env) != Some((1, 1))
+        || refuse_if_popup_open(env).is_err()
+    {
+        return None;
+    }
+    let am = shared(env, "ActorManager", "Instance");
+    let gm = shared(env, "GameManager", "sharedManager");
+    if am == nil || gm == nil {
+        return None;
+    }
+    let loading: u8 = msg![env; am m_isLoadMap];
+    let mode: i32 = msg![env; gm gameMode];
+    if loading != 0 || mode != 1 {
+        return None;
+    }
+    let ui: id = msg![env; gm villageUILayer];
+    if !is_kind_of(env, ui, "VillageMenuLayer") {
+        return None;
+    }
+    Some(ui)
+}
+
 fn process_ms() -> u64 {
     static T0: OnceLock<Instant> = OnceLock::new();
     T0.get_or_init(Instant::now).elapsed().as_millis() as u64
@@ -1955,10 +2233,19 @@ fn due(pending: &AtomicBool, next_try_ms: &AtomicU64) -> bool {
 }
 
 /// ns_run_loop::run_run_loop 主线程每轮都调,平时只有三次原子读。
-pub fn run_loop_pending() -> bool {
-    NEG_GOLD_CHECK_PENDING.load(Ordering::Relaxed)
+pub fn run_loop_pending(env: &Environment) -> bool {
+    // [2026-10-07 第十一轮 R11-F-4] 墙钟跳变检测每轮做一次(只读两个时钟),跳了就排一次昼夜对钟。
+    if day_night_clock_jumped() {
+        DAY_NIGHT_RESYNC_PENDING.store(true, Ordering::Relaxed);
+        DAY_NIGHT_NEXT_TRY_MS.store(0, Ordering::Relaxed);
+    }
+    env.divine.due()
+        || env.haiwang.due()
+        || NEG_GOLD_CHECK_PENDING.load(Ordering::Relaxed)
         || due(&FIRST_CHARGE_PENDING, &FIRST_CHARGE_NEXT_TRY_MS)
         || due(&RECHARGE_UNLOCK_PENDING, &RECHARGE_UNLOCK_NEXT_TRY_MS)
+        || due(&PERIODIC_SAVE_ON, &PERIODIC_SAVE_NEXT_MS)
+        || due(&DAY_NIGHT_RESYNC_PENDING, &DAY_NIGHT_NEXT_TRY_MS)
 }
 
 /// 运行循环受理点(ns_run_loop,perform 相位之后):栈上没有游戏方法体,可以自由发宿主消息;不在 intercept 里,不碰寄存器。
@@ -1967,7 +2254,10 @@ pub fn run_loop_poll(env: &mut Environment) {
     let neg_gold = NEG_GOLD_CHECK_PENDING.swap(false, Ordering::Relaxed);
     let gift = due(&FIRST_CHARGE_PENDING, &FIRST_CHARGE_NEXT_TRY_MS);
     let unlock = due(&RECHARGE_UNLOCK_PENDING, &RECHARGE_UNLOCK_NEXT_TRY_MS);
-    if !neg_gold && !gift && !unlock {
+    let periodic = due(&PERIODIC_SAVE_ON, &PERIODIC_SAVE_NEXT_MS);
+    let day_night = due(&DAY_NIGHT_RESYNC_PENDING, &DAY_NIGHT_NEXT_TRY_MS);
+    let resume = env.divine.due() || env.haiwang.due();
+    if !neg_gold && !gift && !unlock && !periodic && !day_night && !resume {
         return;
     }
     let pool_cls = env.objc.get_known_class("NSAutoreleasePool", &mut env.mem);
@@ -1982,8 +2272,209 @@ pub fn run_loop_poll(env: &mut Environment) {
     if gift {
         first_charge_gift_poll(env);
     }
+    if env.divine.due() {
+        divine::resume(env);
+    } else if env.haiwang.due() {
+        crate::mole_activity::haiwang::resume(env);
+    }
+    if periodic {
+        periodic_local_save_poll(env);
+    }
+    if day_night {
+        day_night_resync(env);
+    }
     let drain_s = sel_of(env, "drain");
     let _: () = msg_send(env, (pool, drain_s));
+}
+
+/// [2026-10-07 第十一轮 R11-F-4] 昼夜要重新对钟(见 day_night_resync)。不在主村、也不在黄金岛上时每 2 秒再试一次。
+static DAY_NIGHT_RESYNC_PENDING: AtomicBool = AtomicBool::new(false);
+static DAY_NIGHT_NEXT_TRY_MS: AtomicU64 = AtomicU64::new(0);
+
+/// [2026-10-07 第十一轮 R11-F-4] 自上一轮以来墙钟有没有跳变:时间旅行(time_jump_generation 变了),或宿主墙钟前跳/后退
+/// 超过 2 分钟(电脑睡眠唤醒、改了系统时间)。每轮运行循环一次。
+/// [2026-12-24 第二十轮] 不再拿单调钟对照:Windows 的 Instant(QueryPerformanceCounter)睡眠期间照走,两边增量一样,判不出睡过,
+/// 合盖一夜醒来村里还是睡前的昼夜。代价是主循环被挡住两分钟以上(弹窗挂着、手机切后台)也多对一次钟,结果相同。
+fn day_night_clock_jumped() -> bool {
+    use std::cell::Cell;
+    use std::time::{Duration, SystemTime};
+    thread_local! {
+        static LAST: Cell<Option<(SystemTime, u64)>> = const { Cell::new(None) };
+    }
+    let now_wall = SystemTime::now();
+    let generation = crate::libc::time::time_jump_generation();
+    let threshold = Duration::from_secs(120);
+    LAST.with(|last| {
+        let jumped = match last.get() {
+            None => false,
+            Some((wall, gen)) => {
+                gen != generation
+                    || match now_wall.duration_since(wall) {
+                        Ok(forward) => forward > threshold,
+                        Err(back) => back.duration() > threshold,
+                    }
+            }
+        };
+        last.set(Some((now_wall, generation)));
+        jumped
+    })
+}
+
+/// [2026-10-07 第十一轮 R11-F-4] 昼夜重新对钟。-[CommonEffectController innerupdate4DayNight:]@0x321f00 每次只把
+/// secondsInTaday_ 加 1(按 1 秒排程,一帧最多触发一次,长停顿后只补 1 秒),按 NSCalendar 重新取钟点的
+/// resetSecondsInToday 全二进制只有 applicationDidBecomeActive: 调(0x10da4/0x10eac)。真机睡眠/改时间都会经历
+/// 失活→激活;桌面电脑睡眠唤醒不发,时间旅行只补发 applicationSignificantTimeChange:(游戏只 setNextDeltaTimeZero:),
+/// 于是白天黑夜与真实钟点错开,要最小化再还原或重启才恢复。这里照原版 didBecomeActive 的做法补调
+/// resetSecondsInToday 与 checkIsNightComing(重复排程只会更新间隔),只在主村或黄金岛加载完成后做,否则留到之后。
+/// 运行循环受理点,不在帧栈上。
+fn day_night_resync(env: &mut Environment) {
+    DAY_NIGHT_NEXT_TRY_MS.store(process_ms() + 2000, Ordering::Relaxed);
+    let Some((scene, _)) = scene_and_mode(env) else {
+        return;
+    };
+    // [2026-12-25 第二十轮] 原版回到前台时,在岛上(GameNewScene,0x10e86..0x10ec8)和主村一样对钟;进出岛的过场由 island_settled 挡住。
+    if scene != 1 && !(scene == 10 && crate::mole_cheats::island_settled()) {
+        return;
+    }
+    let am = shared(env, "ActorManager", "Instance");
+    if am == nil {
+        return;
+    }
+    let s = sel_of(env, "m_isLoadMap");
+    let loading: u8 = msg_send(env, (am, s));
+    if loading != 0 {
+        return;
+    }
+    let cec = shared(env, "CommonEffectController", "sharedManager");
+    DAY_NIGHT_RESYNC_PENDING.store(false, Ordering::Relaxed);
+    if cec == nil {
+        return;
+    }
+    let s = sel_of(env, "resetSecondsInToday");
+    let _: () = msg_send(env, (cec, s));
+    let s = sel_of(env, "checkIsNightComing");
+    let _: () = msg_send(env, (cec, s));
+    log!("[时间] 墙钟跳变(时间旅行、电脑睡醒、停了很久):已照 applicationDidBecomeActive: 重新对昼夜钟点");
+}
+
+/// [2026-10-06 第九轮 R9-C1b] 定时本地落盘(见 PERIODIC_SAVE_ON)。先把下次时刻推后 60 秒,再照 -[GameManager sendGameData2Server:]
+/// 的门槛顺序逐项判:[ActorManager Instance].m_isLoadMap == 0(0x20f42)、(离线没有 isReachable,改判「离线」)、
+/// [GameManager gameMode] == 1(0x20f92)、villageLayer 有子节点(0x20fa6/0x20fd0)、[GameData mapdata] 非空(0x20ffe),
+/// 另加 curSceneId == 1(岛上、好友村不做);再要求 CFAbsoluteTime 现在 − userInfoData.updateTime < 240
+/// (0x2127a..0x21286,常量 0x21308,同一时钟含时间旅行偏移)。注意 -[GameData saveUserInfoData] 自己在 0x75562..0x75578
+/// 把 updateTime 刷成当前时刻,所以只要最近 4 分钟内存过一次档(进村、切后台、各事件存档点、上一次定时落盘),之后就是
+/// 每 60 秒存一次——原版联网在主村时同样如此(实测挂机 5 分钟每分钟一次);240 秒门只在长时间没存过档时拦一下。
+/// 满足后照 -[GameData encodeLocalMapData] 的本地部分:mapdata 条数 ≥ 2(0x8532e)才 saveUserInfoData、saveMapData
+/// (新号物件不足 14 件时 saveMapData: 0x76934 由原版自己跳过)。运行循环受理点、自动释放池内调用,不在帧栈上。
+fn periodic_local_save_poll(env: &mut Environment) {
+    let next = process_ms() + PERIODIC_SAVE_INTERVAL_MS;
+    let divine = DIVINE_SAVE_PENDING.swap(false, Ordering::Relaxed);
+    let requested = PERIODIC_SAVE_NEXT_MS.swap(next, Ordering::Relaxed) == 0;
+    if env.options.network_access {
+        PERIODIC_SAVE_ON.store(false, Ordering::Relaxed);
+        return;
+    }
+    // 长时间不打开成就时，原版可能一直不读 onlineTimer。与跨日补记共用
+    // 主线程的定时检查，独立于下面的地图保存条件，避免退出时整段在线时长丢失。
+    let save_stats = {
+        let mut s = side();
+        let new_day = s.village_entered && note_next_login_day(&mut s);
+        flush_online_if_due(&mut s) || new_day
+    };
+    if save_stats {
+        side_save(env);
+    }
+    // 失焦时赶着存的这一次没过门槛(手上正拿着物件、正在加载):几秒后再试,不白占一次定时。
+    if !periodic_local_save(env, divine) && requested {
+        PERIODIC_SAVE_NEXT_MS.store(process_ms() + 5_000, Ordering::Relaxed);
+    }
+}
+
+/// 门槛全过并存了返回 true。
+fn periodic_local_save(env: &mut Environment, divine: bool) -> bool {
+    let Some((scene, _)) = scene_and_mode(env) else {
+        return false;
+    };
+    if scene != 1 {
+        return false;
+    }
+    let am = shared(env, "ActorManager", "Instance");
+    if am == nil {
+        return false;
+    }
+    let s = sel_of(env, "m_isLoadMap");
+    let loading: u8 = msg_send(env, (am, s));
+    if loading != 0 {
+        return false;
+    }
+    let gm = shared(env, "GameManager", "sharedManager");
+    if gm == nil {
+        return false;
+    }
+    let s = sel_of(env, "gameMode");
+    let mode: i32 = msg_send(env, (gm, s));
+    // -[VillageMenuLayer onAddAllDivineGifts] 在 0x62d40 设模式 17。
+    // 上一件已由 finishBuild: 写入地图，下一件只是手上的预览，尚未入图。
+    // 只在奖品回调后的这次主线程检查放行，不放宽移动、仓库或串门的保存条件。
+    if mode != 1 && !(divine && mode == 17) {
+        return false;
+    }
+    let s = sel_of(env, "villageLayer");
+    let village: id = msg_send(env, (gm, s));
+    if village == nil {
+        return false;
+    }
+    let s = sel_of(env, "children");
+    let children: id = msg_send(env, (village, s));
+    if children == nil {
+        return false;
+    }
+    let count_s = sel_of(env, "count");
+    let n: u32 = msg_send(env, (children, count_s));
+    if n == 0 {
+        return false;
+    }
+    let gd = shared(env, "GameData", "sharedInstance");
+    if gd == nil {
+        return false;
+    }
+    let s = sel_of(env, "mapdata");
+    let mapdata: id = msg_send(env, (gd, s));
+    if mapdata == nil {
+        return false;
+    }
+    let entries: u32 = msg_send(env, (mapdata, count_s));
+    let s = sel_of(env, "userInfoData");
+    let ui: id = msg_send(env, (gd, s));
+    if ui == nil {
+        return false;
+    }
+    let s = sel_of(env, "updateTime");
+    let updated: f64 = msg_send(env, (ui, s));
+    let idle = crate::frameworks::core_foundation::time::cf_absolute_time_now() - updated;
+    // 连续两件实物之间没有数值奖励刷新 updateTime。若摆放超过四分钟，
+    // 刚按勾的物件也会被当作长期无变化而漏存。仅放行这次占卜回调的保存。
+    if idle >= 240.0 && !divine && !matches!(env.haiwang, crate::mole_activity::haiwang::Journal::Confirmed(_)) {
+        return false;
+    }
+    if entries < 2 {
+        return false;
+    }
+    let started = Instant::now();
+    let s = sel_of(env, "saveUserInfoData");
+    let _: () = msg_send(env, (gd, s));
+    let s = sel_of(env, "saveMapData");
+    let _: () = msg_send(env, (gd, s));
+    let k = PERIODIC_SAVE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if k == 1 || k % 10 == 0 {
+        log!(
+            "[存档] 离线定时落盘(原版 sendGameData2Server: 的本地部分)第 {} 次:距上次改数据 {:.0} 秒,用时 {} 毫秒",
+            k,
+            idle,
+            started.elapsed().as_millis()
+        );
+    }
+    true
 }
 
 /// [SceneMannager curSceneId] 与 [WrapperManager currentGameMode](岛上读 NewGameManager.gameMode,-[WrapperManager

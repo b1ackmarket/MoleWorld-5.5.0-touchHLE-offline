@@ -11,6 +11,10 @@
 //! AppDelegate 的 tag 框,index 0 就是 exit(0);MainMenuScene 关框即重连,等于无退避自动重连)。
 //!
 //! 现在的做法:
+//! - [2026-10-28] 用户要求弹框一律用系统原生弹窗、不许自己绘制:[pump] 取到队首弹框后先用宿主原生弹窗
+//!   (Window::show_native_alert = SDL_ShowMessageBox:iOS UIAlertController、Mac NSAlert、安卓 AlertDialog、
+//!   Windows 系统对话框)阻塞显示,玩家点了哪个按钮就按真实索引走 [dismiss]。下面的自绘覆盖层与触摸改道
+//!   只在原生弹窗显示失败时兜底。
 //! - `show` 只把弹框压进 Rust 队列(持有一次 retain),同一时刻只显示队首一个(防叠加);
 //!   由 [pump](uikit::handle_events 每轮运行循环调用)挂到 keyWindow 最上层。
 //!   keyWindow 还没建好、或作弊菜单开着时继续排队,下一帧再试。
@@ -97,6 +101,9 @@ pub struct State {
     /// 以前只有一个不记手指的 capture 槽:别的手指的抬起会被吞掉(游戏残留只有 began 的触点),
     /// 真正按弹框那根的抬起反被当成孤立抬起传给游戏,弹框点击也丢了。
     owned_fingers: HashSet<FingerId>,
+    /// [2026-10-29 R18-D-2] 本轮运行循环里显示过系统原生弹窗:剩下已排队的按下都归弹框(见 swallow_down_after_native)。
+    /// 每轮 handle_events 开头由 begin_round 清掉。
+    swallow_downs: bool,
     /// "keyWindow 还没建好"的日志只打一次。
     waiting_logged: bool,
 }
@@ -156,8 +163,13 @@ const BTN_GAP: CGFloat = 10.0;
 const TITLE_FONT_SIZE: CGFloat = 21.0;
 const MESSAGE_FONT_SIZE: CGFloat = 17.0;
 const BUTTON_FONT_SIZE: CGFloat = 18.0;
-/// 松手判定的容差:手指从按钮上略微滑出仍算点击。
-const UP_SLOP: CGFloat = 24.0;
+/// 松手判定的容差:手指从【按下的那个】按钮上滑出这么远仍算点击(UIControl 跟踪时 bounds 外约 70 点仍算内部)。
+/// [2026-10-11 触摸 P0] 原来 24 点且在全部按钮里找第一个命中的:两键并排时左键的容差区盖住右键最左边 14 点,
+/// 按下是右键、松手先命中左键,down≠up 不算点击,手指不动也必然失败。改为只判按下的那个按钮。
+const UP_SLOP: CGFloat = 70.0;
+/// [2026-10-11 触摸 P0] 按下判定的容差:落在按钮外这么近的点按最近的按钮算(按钮行上方 18 点、两键间 10 点的空隙
+/// 不再是死区)。长屏手机上 768 逻辑点只有约 390pt,46 点高的按钮才约 23pt,零容差很容易按偏。
+const DOWN_SLOP: CGFloat = 18.0;
 /// 同时排队的弹框上限;超出后按旧行为自动关闭,防止周期性弹框无限堆积。
 const MAX_QUEUED: usize = 8;
 
@@ -407,6 +419,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 };
 
 /// 无头模式或 MOLE_ALERT_AUTODISMISS(设为非 "0" 的值)时,沿用旧的"约 1 帧后按索引 0 自动关闭"。
+/// [2026-10-06] 曾因 iOS 上覆盖层画不出来而让 iOS 默认自动关闭(ac4b354);iOS 线已修好合成画布的呈现
+/// (改在游戏上下文的视图里呈现,见 iOS 线 eagl::present_composited_pixels_in_guest_view),恢复照原版等玩家点。
 fn auto_dismiss_mode(env: &Environment) -> bool {
     if env.options.headless {
         return true;
@@ -582,7 +596,102 @@ pub fn pump(env: &mut Environment) {
         return;
     }
     env.framework_state.uikit.ui_alert_view.waiting_logged = false;
+    // [2026-10-28] 用户要求弹框一律用系统原生弹窗、不许自己绘制:先用宿主原生弹窗(阻塞到玩家点掉),
+    // 点了哪个按钮就按真实索引走 dismiss(回调顺序与点自绘覆盖层完全相同)。只有原生弹窗显示失败时才退回自绘覆盖层。
+    // [2026-10-29 R18-D-2] 原生弹窗阻塞到玩家点掉才返回,期间系统对话框会吃掉游戏手里还按着的手指的抬起:
+    // 先把它们以取消结束(与真机弹框盖上来时 UIKit 取消底下触摸一致),免得游戏残留只有 began 的触点。
+    crate::frameworks::uikit::cancel_tracked_touches(env, "系统原生弹窗弹出");
+    if let Some(index) = show_native(env, front) {
+        log!("[弹框] 系统原生弹窗 {:?} 玩家点了索引 {}", front, index);
+        env.framework_state.uikit.ui_alert_view.swallow_downs = true;
+        skip_next_frame_delta(env);
+        dismiss(env, front, index, /* clicked: */ true);
+        return;
+    }
+    log!("[弹框] 系统原生弹窗不可用,{:?} 退回自绘覆盖层", front);
     present(env, front, window);
+}
+
+/// [2026-10-29 R18-D-3] 原生弹窗阻塞期间游戏一帧都没跑,关掉后 -[CCDirector calculateDeltaTime]@0x2c7d74 会把整段停留时长
+/// 当成一帧的 dt(动作一步跳完、粒子余量暴涨)。原版 UIAlertView 不阻塞,弹框底下照常逐帧走,不会有这一大帧。
+/// 照游戏自己处理时间跳变的写法(-[iMoleVillageAppDelegate applicationSignificantTimeChange:]@0x11a80)让下一帧 dt 归零。
+/// 在 handle_events 里调用,不在帧栈上,可以发消息;没有 CCDirector 类(别的游戏)时什么都不做。
+fn skip_next_frame_delta(env: &mut Environment) {
+    let class = env.objc.get_known_class("CCDirector", &mut env.mem);
+    if class == nil {
+        return;
+    }
+    let director: id = msg![env; class sharedDirector];
+    if director != nil {
+        () = msg![env; director setNextDeltaTimeZero:true];
+    }
+}
+
+/// [2026-10-29 R18-D-2] 每轮 handle_events 开头调用:清掉上一轮「显示过原生弹窗」的标记。
+pub fn begin_round(env: &mut Environment) {
+    env.framework_state.uikit.ui_alert_view.swallow_downs = false;
+}
+
+/// [2026-10-29 R18-D-2] 本轮显示过系统原生弹窗时,把这次按下整个归弹框(返回 true = 不交给游戏),
+/// 并记进 owned_fingers,让它之后的移动/抬起/取消也被吞掉。
+/// 根因:自绘覆盖层是「先挂上、再吞同一轮已排队的按下」(10-10 触摸 P0);原生弹窗阻塞到点掉后立刻关闭,
+/// overlay 从没设上,于是弹框出现前就排在 SDL 队列里的按下(卡顿时连点、两指交替点)在关框后照样交给游戏,
+/// 同一按钮再触发一次排出第二个弹框,或点穿到下面。真机 show 同步建立弹框窗口,这些按下都落在弹框上。
+pub fn swallow_down_after_native(env: &mut Environment, map: &HashMap<FingerId, Coords>) -> bool {
+    let state = &mut env.framework_state.uikit.ui_alert_view;
+    if !state.swallow_downs || map.is_empty() {
+        return false;
+    }
+    if state.capture.as_ref().is_some_and(|c| map.contains_key(&c.finger)) {
+        state.capture = None;
+    }
+    state.owned_fingers.extend(map.keys().copied());
+    log!("[弹框] 原生弹窗关闭后吞掉本轮已排队的按下 {:?}", map.keys().collect::<Vec<_>>());
+    true
+}
+
+/// [2026-10-28] 用宿主系统原生弹窗显示弹框,返回被点按钮的真实索引;显示失败返回 None。
+/// 没有按钮的框(原版只能等程序关闭)补一个「确定」键,按索引 0 关闭,与以前自绘覆盖层「点任意处按索引 0 关闭」一致。
+fn show_native(env: &mut Environment, alert: id) -> Option<NSInteger> {
+    let (title, message, button_titles, cancel_index) = {
+        let host = env.objc.borrow::<UIAlertViewHostObject>(alert);
+        (
+            host.title,
+            host.message,
+            host.button_titles.clone(),
+            host.cancel_index,
+        )
+    };
+    let to_string = |env: &mut Environment, s: id| -> String {
+        if s == nil {
+            String::new()
+        } else {
+            ns_string::to_rust_string(env, s).into_owned()
+        }
+    };
+    let title = to_string(env, title);
+    let message = to_string(env, message);
+    let mut buttons: Vec<String> = button_titles.iter().map(|&t| to_string(env, t)).collect();
+    let mut cancel = if cancel_index >= 0 && (cancel_index as usize) < buttons.len() {
+        Some(cancel_index as usize)
+    } else {
+        None
+    };
+    if buttons.is_empty() {
+        buttons.push(String::from("确定"));
+        cancel = None;
+    }
+    log!("[弹框] 系统原生弹窗 {:?}:{} / {} 按钮 {:?}(取消键 {:?})", alert, title, message, buttons, cancel);
+    // [2026-10-29] 测试开关:MOLE_NATIVE_ALERT_FAKE_CLICK=1 时不真弹(原生弹窗阻塞,无头脚本点不到),直接当作点了索引 0,
+    // 走与真点完全相同的后续路径(吞本轮已排队的按下、dismiss 回调)。不设时行为不变。
+    if std::env::var("MOLE_NATIVE_ALERT_FAKE_CLICK").is_ok_and(|v| v != "0") {
+        log!("[弹框] 测试开关 MOLE_NATIVE_ALERT_FAKE_CLICK:不显示,按点了索引 0 处理");
+        return Some(0);
+    }
+    let index = env.on_parent_stack_in_coroutine(move |window, _options| {
+        window.show_native_alert(&title, &message, &buttons, cancel)
+    })?;
+    Some(index as NSInteger)
 }
 
 /// [扫描修 2026-09-15] uikit.rs 在把触摸交给游戏前先调用。
@@ -598,6 +707,11 @@ pub fn pump(env: &mut Environment) {
 /// - 滚轮合成的虚拟捏合手指(FingerId::PinchA/PinchB,R1-1)归弹框时只吞不点:以前光标停在按钮上
 ///   滚一格,两根虚拟手指都落在按钮内,约 150ms 后结束时就回调 clickedButtonAtIndex:(Porter tag1326 等框
 ///   索引 0 = exit(0)),无按钮框(tap_anywhere)滚一下就被关闭。
+/// [2026-11-07 第十九轮] 自绘弹框覆盖层正在显示(模态):桌面滚轮翻列表时不滚底下的列表。
+pub fn overlay_showing(env: &Environment) -> bool {
+    env.framework_state.uikit.ui_alert_view.overlay.is_some()
+}
+
 pub fn filter_touch_event(env: &mut Environment, event: Event) -> Option<Event> {
     match event {
         Event::TouchesDown(map) => filter_touches_down(env, map).map(Event::TouchesDown),
@@ -664,7 +778,7 @@ fn filter_touches_down(
                 continue;
             }
             let (lx, ly) = overlay.map.guest_to_logical(x, y);
-            let pressed = hit_button(overlay, lx, ly, 0.0);
+            let pressed = hit_button(overlay, lx, ly, DOWN_SLOP);
             let better = match chosen {
                 None => true,
                 Some((_, previous)) => previous.is_none() && pressed.is_some(),
@@ -731,10 +845,9 @@ fn filter_touches_end(
                             Some(0)
                         } else {
                             let (lx, ly) = overlay.map.guest_to_logical(x, y);
-                            match (capture.pressed, hit_button(overlay, lx, ly, UP_SLOP)) {
-                                (Some(down), Some(up)) if down == up => Some(down),
-                                _ => None,
-                            }
+                            capture
+                                .pressed
+                                .filter(|&down| button_contains(overlay, down, lx, ly, UP_SLOP))
                         }
                     }
                     _ => None,
@@ -758,14 +871,30 @@ fn filter_touches_end(
     }
 }
 
+/// 点到按钮矩形的距离(在矩形内为 0)。
+fn button_distance(&(x, y, w, h, _): &(CGFloat, CGFloat, CGFloat, CGFloat, NSInteger), lx: CGFloat, ly: CGFloat) -> CGFloat {
+    let dx = (x - lx).max(0.0).max(lx - (x + w));
+    let dy = (y - ly).max(0.0).max(ly - (y + h));
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// [2026-10-11 触摸 P0] 按下:距离不超过 slop 的按钮里取最近的一个(在某个按钮内部时距离为 0,必然选它)。
 fn hit_button(overlay: &Overlay, lx: CGFloat, ly: CGFloat, slop: CGFloat) -> Option<NSInteger> {
     overlay
         .buttons
         .iter()
-        .find(|&&(x, y, w, h, _)| {
-            lx >= x - slop && lx <= x + w + slop && ly >= y - slop && ly <= y + h + slop
-        })
-        .map(|&(_, _, _, _, index)| index)
+        .map(|b| (button_distance(b, lx, ly), b.4))
+        .filter(|&(d, _)| d <= slop)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, index)| index)
+}
+
+/// [2026-10-11 触摸 P0] 松手:只看按下的那个按钮外扩 slop 后是否仍包含抬起点。
+fn button_contains(overlay: &Overlay, index: NSInteger, lx: CGFloat, ly: CGFloat, slop: CGFloat) -> bool {
+    overlay
+        .buttons
+        .iter()
+        .any(|b| b.4 == index && button_distance(b, lx, ly) <= slop)
 }
 
 fn rect(x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat) -> CGRect {

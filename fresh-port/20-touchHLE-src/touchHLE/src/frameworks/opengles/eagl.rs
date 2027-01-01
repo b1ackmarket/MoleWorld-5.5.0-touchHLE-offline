@@ -7,7 +7,7 @@
 
 use crate::dyld::{ConstantExports, HostConstant};
 use crate::frameworks::core_animation::ca_eagl_layer::{
-    find_fullscreen_eagl_layer, get_pixels_vec_for_presenting, present_pixels,
+    find_fullscreen_eagl_layer_and_rotation, get_pixels_vec_for_presenting, present_pixels,
 };
 use crate::frameworks::core_graphics::{CGRect, CGSize};
 use crate::frameworks::foundation::ns_string::get_static_str;
@@ -16,6 +16,7 @@ use crate::gles::gles11_raw as gles11; // constants only
 use crate::gles::gles11_raw::types::*;
 use crate::gles::present::{present_frame, FpsCounter};
 use crate::gles::{create_gles1_ctx, gles1_on_gl2, GLESContext, GLES};
+use crate::matrix::Matrix;
 use crate::mem::MutPtr;
 use crate::objc::{id, msg, nil, objc_classes, release, retain, ClassExports, HostObject};
 use crate::options::Options;
@@ -59,6 +60,16 @@ const kEAGLRenderingAPIOpenGLES2: EAGLRenderingAPI = 2;
 #[allow(dead_code)]
 const kEAGLRenderingAPIOpenGLES3: EAGLRenderingAPI = 3;
 
+// [2026-10-06 第十轮 R10-A2] 快路径的浮层画布纹理(建在游戏上下文里):(纹理名, 画布宽, 画布高, 是否叠加,
+// 有内容的矩形 x0, y0, x1, y1 [GL 坐标,左闭右开])。
+// 合成器在运行循环里只把「找全屏层时被跳过的小浮层」画进一张透明的整屏画布,读回变动区域交给这里上传
+// (upload_fastpath_overlay_region);快路径出帧时在游戏画面之上半透明叠加这张纹理(draw_overlay_texture),
+// 公告板正文、好友村搜索框等浮层照原版可见,又不必为它们退回每帧整屏回读的慢路径。
+thread_local! {
+    static OVERLAY_TEX: std::cell::Cell<(GLuint, u32, u32, bool, (u32, u32, u32, u32))> =
+        const { std::cell::Cell::new((0, 0, 0, false, (0, 0, 0, 0))) };
+}
+
 pub(super) struct EAGLContextHostObject {
     pub(super) gles_ctx: Option<Box<dyn GLESContext>>,
     /// Mapping of OpenGL ES renderbuffer names to `EAGLDrawable` instances
@@ -67,8 +78,18 @@ pub(super) struct EAGLContextHostObject {
     fps_counter: Option<FpsCounter>,
     next_frame_due: Option<Instant>,
     pub mapped_buffers: HashMap<GLuint, (MutPtr<GLvoid>, *mut GLvoid)>,
+    present_texture: Option<PresentTexture>,
 }
 impl HostObject for EAGLContextHostObject {}
+
+/// [2026-12-24 省电] 直接上屏时画到窗口上的那张纹理,尺寸不变就一直用同一张:原来每帧新建、删除一张整屏纹理,驱动每次都要
+/// 重新分配、回收几兆显存。纹理名只在创建它的图形上下文里有效,所以跟着上下文存。
+#[derive(Clone, Copy)]
+struct PresentTexture {
+    name: GLuint,
+    width: GLsizei,
+    height: GLsizei,
+}
 
 pub const CLASSES: ClassExports = objc_classes! {
 
@@ -83,6 +104,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         fps_counter: None,
         next_frame_due: None,
         mapped_buffers: HashMap::new(),
+        present_texture: None,
     });
     env.objc.alloc_object(this, host_object, &mut env.mem)
 }
@@ -91,6 +113,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.framework_state.opengles.current_ctx_for_thread(env.current_thread).unwrap_or(nil)
 }
 + (bool)setCurrentContext:(id)context { // EAGLContext*
+    super::gles_guest::on_guest_context_switch();
     retain(env, context);
 
     let current_ctx = env.framework_state.opengles.current_ctx_for_thread(env.current_thread);
@@ -277,7 +300,8 @@ pub const CLASSES: ClassExports = objc_classes! {
             .count_frame(format_args!("EAGLContext {this:?}"));
     }
 
-    let fullscreen_layer = find_fullscreen_eagl_layer(env);
+    let fullscreen = find_fullscreen_eagl_layer_and_rotation(env);
+    let fullscreen_layer = fullscreen.map_or(nil, |(layer, _)| layer);
 
     // Unclear from documentation if this method requires the context to be
     // current, but it would be weird if it didn't?
@@ -304,7 +328,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     // We're presenting to the opaque CAEAGLLayer that covers the screen.
     // We can use the fast path where we skip composition and present directly.
-    if drawable == fullscreen_layer {
+    if let Some((_, layer_rotation)) = fullscreen.filter(|&(layer, _)| layer == drawable) {
         log_dbg!(
             "Layer {:?} is the fullscreen layer, presenting renderbuffer {:?} directly (fast path).",
             drawable,
@@ -312,8 +336,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         );
         // re-borrow
         unsafe {
-            present_renderbuffer(env);
+            present_renderbuffer(env, layer_rotation);
         }
+        env.framework_state.opengles.direct_frame = Some((renderbuffer, drawable));
     } else {
         if fullscreen_layer != nil {
             // If there's a single layer that covers the screen, and this isn't
@@ -351,7 +376,9 @@ pub const CLASSES: ClassExports = objc_classes! {
             }
         };
         present_pixels(env, drawable, pixels_vec, width, height);
+        env.framework_state.opengles.direct_frame = None;
     }
+    log_frame_rate(drawable == fullscreen_layer);
 
     if let Some(sleep_for) = sleep_for {
         env.sleep(sleep_for);
@@ -546,15 +573,48 @@ unsafe fn read_renderbuffer(gles: &mut dyn GLES, mut pixel_buffer: Vec<u8>) -> (
 /// (which should be provided by the app) to a texture and presents it with
 /// [present_frame], trying to avoid noticeably modifying OpenGL ES state while
 /// doing so. The front and back buffers are then swapped.
-unsafe fn present_renderbuffer(env: &mut Environment) {
+unsafe fn present_renderbuffer(env: &mut Environment, layer_rotation: Matrix<2>) {
     // Save these for when we need to draw the frame
     let viewport = env.window.as_mut().unwrap().viewport();
     // [MoleWorld 智能分辨率] 完整 drawable 尺寸,供 present_frame 的 --ambient-fill 环境补边。
     let full_size = env.window.as_ref().unwrap().drawable_size();
-    let rotation_matrix = env.window.as_mut().unwrap().rotation_matrix();
+    // 图层自身的旋转与窗口方向的旋转相乘:横屏游戏两者正好抵消。只用窗口方向的话画面会侧倒。
+    let rotation_matrix = {
+        let window_rotation = env.window.as_mut().unwrap().rotation_matrix();
+        let [[a, b], [c, d]] = *layer_rotation.multiply(&window_rotation).columns();
+        Matrix::<2>::from_columns([[a.round(), b.round()], [c.round(), d.round()]])
+    };
+    // [2026-10-06 第十轮 R10-A2] 合成器备好了浮层画布、且这次找全屏层时确实跳过了浮层,就叠加上去
+    // (浮层画布是竖屏画布,用窗口方向的旋转)。浮层刚消失时 skipped_overlays 已为空,不会叠出残影。
+    let overlay = {
+        let (texture, canvas_w, canvas_h, active, content) = OVERLAY_TEX.with(|c| c.get());
+        if active
+            && texture != 0
+            && !crate::frameworks::core_animation::ca_eagl_layer::skipped_overlays().is_empty()
+        {
+            Some(FastpathOverlay {
+                texture,
+                canvas: (canvas_w, canvas_h),
+                content,
+                rotation_matrix: env.window.as_mut().unwrap().rotation_matrix(),
+            })
+        } else {
+            None
+        }
+    };
     let virtual_cursor_visible_at = env.window.as_mut().unwrap().virtual_cursor_visible_at();
     // [MoleWorld iOS] 窗口真实默认 framebuffer(桌面/安卓=0),传给 present_frame 绑定。
     let window_default_fbo = env.window.as_ref().unwrap().default_framebuffer();
+
+    let context = env
+        .framework_state
+        .opengles
+        .current_ctx_for_thread(env.current_thread)
+        .unwrap();
+    let old_texture = env
+        .objc
+        .borrow::<EAGLContextHostObject>(context)
+        .present_texture;
 
     let gles_ctx = super::get_thread_context(
         &mut env.framework_state.opengles,
@@ -567,7 +627,7 @@ unsafe fn present_renderbuffer(env: &mut Environment) {
 
     // We can't directly copy the content of the renderbuffer to the default
     // framebuffer (the window), but if we attach it to a framebuffer object, we
-    // can use glCopyTexImage2D() to copy it to a texture, which we can then
+    // can use glCopyTexSubImage2D() to copy it to a texture, which we can then
     // draw to the default framebuffer via a textured quad, which can be
     // rotated, scaled or letterboxed as appropriate.
 
@@ -590,27 +650,56 @@ unsafe fn present_renderbuffer(env: &mut Environment) {
         renderbuffer,
     );
 
-    // Create a texture with a copy of the pixels in the framebuffer
-    let mut texture: GLuint = 0;
-    gles.GenTextures(1, &mut texture);
-    gles.BindTexture(gles11::TEXTURE_2D, texture);
-    gles.CopyTexImage2D(
-        gles11::TEXTURE_2D,
-        0,
-        gles11::RGB as _,
-        0,
-        0,
-        width,
-        height,
-        0,
-    );
-    // The texture will not have any mip levels so we must ensure the filter
-    // does not use them, else rendering will fail.
-    gles.TexParameteri(
-        gles11::TEXTURE_2D,
-        gles11::TEXTURE_MIN_FILTER,
-        gles11::LINEAR as _,
-    );
+    // Copy the pixels in the framebuffer to the texture
+    // 尺寸没变、纹理也还在才接着用。万一被删掉了就重建,否则会一直黑到下次改尺寸。
+    let reusable = old_texture.filter(|t| {
+        (t.width, t.height) == (width, height) && gles.IsTexture(t.name) == gles11::TRUE
+    });
+    let texture = if let Some(texture) = reusable {
+        gles.BindTexture(gles11::TEXTURE_2D, texture.name);
+        gles.CopyTexSubImage2D(gles11::TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+        texture
+    } else {
+        if let Some(old_texture) = old_texture {
+            gles.DeleteTextures(1, &old_texture.name);
+        }
+        let mut name: GLuint = 0;
+        gles.GenTextures(1, &mut name);
+        gles.BindTexture(gles11::TEXTURE_2D, name);
+        gles.CopyTexImage2D(
+            gles11::TEXTURE_2D,
+            0,
+            gles11::RGB as _,
+            0,
+            0,
+            width,
+            height,
+            0,
+        );
+        // The texture will not have any mip levels so we must ensure the filter
+        // does not use them, else rendering will fail.
+        gles.TexParameteri(
+            gles11::TEXTURE_2D,
+            gles11::TEXTURE_MIN_FILTER,
+            gles11::LINEAR as _,
+        );
+        PresentTexture {
+            name,
+            width,
+            height,
+        }
+    };
+    // 不带旋转时坐标都在 0~1,夹住边缘;带旋转时坐标会越界,必须重复(见 present_frame)。窗口会转,每帧按当时的设。
+    #[cfg(not(target_os = "ios"))]
+    {
+        let wrap = if rotation_matrix == Matrix::<2>::identity() {
+            gles11::CLAMP_TO_EDGE
+        } else {
+            gles11::REPEAT
+        };
+        gles.TexParameteri(gles11::TEXTURE_2D, gles11::TEXTURE_WRAP_S, wrap as _);
+        gles.TexParameteri(gles11::TEXTURE_2D, gles11::TEXTURE_WRAP_T, wrap as _);
+    }
     // [MoleWorld iOS 黑屏根治] 这条是【游戏真机主呈现路径】(EAGL fast path):把屏幕大小
     // 的游戏 renderbuffer CopyTexImage2D 成一张纹理再画到屏幕。该纹理是 NPOT(960×640/
     // 1024×768/自适配尺寸),原版只设了 MIN_FILTER、wrap 停在默认 GL_REPEAT。桌面 GL2.1
@@ -648,22 +737,29 @@ unsafe fn present_renderbuffer(env: &mut Environment) {
     // going to draw. Back up the old state while doing so, so it can be
     // restored later. The app's subsequent drawing will be messed up if we
     // don't restore it.
+    // 只对明确处于关闭状态的开关省去重复操作。若驱动未写回查询
+    // （例如不支持扩展），仍按原先的路径在绘制前后各关闭一次。
+    const UNKNOWN: GLboolean = GLboolean::MAX;
     let old_arrays = {
-        let mut old_arrays = [gles11::FALSE; gles1_on_gl2::ARRAYS.len()];
+        let mut old_arrays = [UNKNOWN; gles1_on_gl2::ARRAYS.len()];
         for (is_enabled, info) in old_arrays.iter_mut().zip(gles1_on_gl2::ARRAYS.iter()) {
             gles.GetBooleanv(info.name, is_enabled);
-            gles.DisableClientState(info.name);
+            if *is_enabled != gles11::FALSE {
+                gles.DisableClientState(info.name);
+            }
         }
         old_arrays
     };
     let old_capabilities = {
-        let mut old_capabilities = [gles11::FALSE; gles1_on_gl2::CAPABILITIES.len()];
+        let mut old_capabilities = [UNKNOWN; gles1_on_gl2::CAPABILITIES.len()];
         for (is_enabled, &name) in old_capabilities
             .iter_mut()
             .zip(gles1_on_gl2::CAPABILITIES.iter())
         {
             gles.GetBooleanv(name, is_enabled);
-            gles.Disable(name);
+            if *is_enabled != gles11::FALSE {
+                gles.Disable(name);
+            }
         }
         old_capabilities
     };
@@ -711,16 +807,23 @@ unsafe fn present_renderbuffer(env: &mut Environment) {
     // Draw the quad
     log_once!("[appframe] 首次 EAGL present_renderbuffer → present_frame(app 自身渲染首帧;已绑默认 VAO 的 EAGL 上下文)");
     present_frame(gles, viewport, full_size, rotation_matrix, virtual_cursor_visible_at, window_default_fbo);
+    if let Some(overlay) = overlay {
+        draw_overlay_texture(gles, viewport, overlay);
+        let dumped = if crate::window::test_canvas_active() {
+            (0, 0, full_size.0, full_size.1)
+        } else {
+            viewport
+        };
+        crate::mole_diag::dump_frame_again(gles, dumped);
+    }
 
-    // Clean up the texture
-    gles.DeleteTextures(1, &texture);
-
-    // Restore all the state saved before rendering
+    // 上屏、虚拟光标和叠加层只可能开启以下两种数组及两种能力。
+    // 原来已开启的逐个恢复，其余仅复位可能被改动的开关。
     for (&is_enabled, info) in old_arrays.iter().zip(gles1_on_gl2::ARRAYS.iter()) {
         match is_enabled {
             gles11::TRUE => gles.EnableClientState(info.name),
-            gles11::FALSE => gles.DisableClientState(info.name),
-            _ => unreachable!(),
+            gles11::FALSE if !matches!(info.name, gles11::VERTEX_ARRAY | gles11::TEXTURE_COORD_ARRAY) => {}
+            _ => gles.DisableClientState(info.name),
         }
     }
     for (&is_enabled, &name) in old_capabilities
@@ -729,8 +832,8 @@ unsafe fn present_renderbuffer(env: &mut Environment) {
     {
         match is_enabled {
             gles11::TRUE => gles.Enable(name),
-            gles11::FALSE => gles.Disable(name),
-            _ => unreachable!(),
+            gles11::FALSE if !matches!(name, gles11::TEXTURE_2D | gles11::BLEND) => {}
+            _ => gles.Disable(name),
         }
     }
     for mode in [gles11::MODELVIEW, gles11::PROJECTION, gles11::TEXTURE] {
@@ -791,4 +894,242 @@ unsafe fn present_renderbuffer(env: &mut Environment) {
     gles.BindFramebufferOES(gles11::FRAMEBUFFER_OES, old_framebuffer);
 
     // { let err = gles.GetError(); if err != 0 { panic!("{:#x}", err); } }
+
+    std::mem::drop(gles_boxed);
+    env.objc
+        .borrow_mut::<EAGLContextHostObject>(context)
+        .present_texture = Some(texture);
+}
+
+/// [2026-10-06 第十轮 R10-A2] 快路径要叠加的浮层:浮层画布纹理、画布尺寸、有内容的矩形(GL 坐标 x0, y0, x1, y1)、
+/// 画布的旋转(浮层画布与合成画布同为竖屏画布,用窗口方向的旋转;游戏帧本身是横屏不旋转)。
+#[derive(Clone, Copy)]
+struct FastpathOverlay {
+    texture: GLuint,
+    canvas: (u32, u32),
+    content: (u32, u32, u32, u32),
+    rotation_matrix: Matrix<2>,
+}
+
+/// [2026-10-06 第十轮 R10-A2] 在 present_frame 画好的画面上,用预乘 alpha 混合(与合成器一致:ONE, ONE_MINUS_SRC_ALPHA)
+/// 叠加浮层画布。只画有内容的那块矩形,不画整屏:模拟器的 GLES 是软件光栅化,每帧多一个整屏混合四边形
+/// 实测好友村帧率从 24.5 掉到 14.5。映射与 present_frame 一致:顶点 v 对应纹理坐标 R·(v/2)+0.5(绕中心旋转),
+/// 所以纹理坐标 tc 处的顶点是 v = 2·R⁻¹·(tc−0.5)。不清屏。只在 present_renderbuffer 存还状态的区间里调用。
+unsafe fn draw_overlay_texture(
+    gles: &mut dyn GLES,
+    viewport: (u32, u32, u32, u32),
+    overlay: FastpathOverlay,
+) {
+    let FastpathOverlay {
+        texture,
+        canvas: (canvas_w, canvas_h),
+        content: (x0, y0, x1, y1),
+        rotation_matrix,
+    } = overlay;
+    if x1 <= x0 || y1 <= y0 || canvas_w == 0 || canvas_h == 0 {
+        return;
+    }
+    let Some(inverse) = rotation_matrix.inverse() else {
+        return;
+    };
+    if gles.IsTexture(texture) != gles11::TRUE {
+        return;
+    }
+    gles.Viewport(viewport.0 as _, viewport.1 as _, viewport.2 as _, viewport.3 as _);
+    gles.BindBuffer(gles11::ARRAY_BUFFER, 0);
+    gles.ActiveTexture(gles11::TEXTURE0);
+    gles.ClientActiveTexture(gles11::TEXTURE0);
+    let (s0, s1) = (x0 as f32 / canvas_w as f32, x1 as f32 / canvas_w as f32);
+    let (t0, t1) = (y0 as f32 / canvas_h as f32, y1 as f32 / canvas_h as f32);
+    let tex_coords: [f32; 12] = [s0, t0, s0, t1, s1, t0, s1, t0, s0, t1, s1, t1];
+    let mut vertices = [0f32; 12];
+    let mut i = 0;
+    while i < tex_coords.len() {
+        let [x, y] = inverse.transform([tex_coords[i] - 0.5, tex_coords[i + 1] - 0.5]);
+        vertices[i] = 2.0 * x;
+        vertices[i + 1] = 2.0 * y;
+        i += 2;
+    }
+    gles.MatrixMode(gles11::TEXTURE);
+    gles.LoadIdentity();
+    gles.EnableClientState(gles11::VERTEX_ARRAY);
+    gles.VertexPointer(2, gles11::FLOAT, 0, vertices.as_ptr() as *const GLvoid);
+    gles.EnableClientState(gles11::TEXTURE_COORD_ARRAY);
+    gles.TexCoordPointer(2, gles11::FLOAT, 0, tex_coords.as_ptr() as *const GLvoid);
+    gles.BindTexture(gles11::TEXTURE_2D, texture);
+    gles.Enable(gles11::TEXTURE_2D);
+    gles.Color4f(1.0, 1.0, 1.0, 1.0);
+    gles.Enable(gles11::BLEND);
+    gles.BlendFunc(gles11::ONE, gles11::ONE_MINUS_SRC_ALPHA);
+    gles.DrawArrays(gles11::TRIANGLES, 0, 6);
+    gles.Disable(gles11::BLEND);
+}
+
+/// [2026-10-06 第十轮 R10-A2] 快路径下没有要叠加的浮层(浮层消失、改走完整合成等):停止叠加。纹理留着复用。
+pub(crate) fn set_fastpath_overlay_inactive() {
+    OVERLAY_TEX.with(|c| {
+        let (texture, width, height, _, content) = c.get();
+        c.set((texture, width, height, false, content));
+    });
+}
+
+/// [2026-10-06 第十轮 R10-A2] 由合成器在运行循环里调用(不在游戏 drawScene 帧栈上,不发任何消息):在游戏上下文里
+/// 把浮层画布的一块区域(GL 行序,自下而上;region = x, y, 宽, 高)写进浮层纹理,并标记快路径要不要叠加它。
+/// 纹理不存在或画布尺寸变了就新建一张全透明的(区域以外本来就是透明的,不必整张重传)。
+/// 结束时游戏上下文保持为当前上下文,SDL 随之把游戏视图挂回窗口(合成时切到内部上下文挂上的是内部视图)。
+/// 返回 false = 当前线程没有游戏上下文。
+pub(crate) unsafe fn upload_fastpath_overlay_region(
+    env: &mut Environment,
+    canvas: (u32, u32),
+    upload: Option<((u32, u32, u32, u32), &[u8])>,
+    content: (u32, u32, u32, u32),
+    active: bool,
+) -> bool {
+    if env
+        .framework_state
+        .opengles
+        .current_ctx_for_thread(env.current_thread)
+        .is_none()
+    {
+        return false;
+    }
+    let gles_ctx = super::get_thread_context(
+        &mut env.framework_state.opengles,
+        &mut env.objc,
+        env.current_thread,
+    );
+    let mut gles_boxed = gles_ctx.make_current(env.window.as_mut().unwrap());
+    let gles = gles_boxed.as_mut();
+    let (mut texture, cached_w, cached_h, _, _) = OVERLAY_TEX.with(|c| c.get());
+    if let Some(((x, y, width, height), pixels)) = upload {
+        let old_texture_2d: GLuint = get_int(gles, gles11::TEXTURE_BINDING_2D) as _;
+        let old_unpack_alignment: GLint = get_int(gles, gles11::UNPACK_ALIGNMENT);
+        gles.PixelStorei(gles11::UNPACK_ALIGNMENT, 4);
+        let reusable = texture != 0
+            && cached_w == canvas.0
+            && cached_h == canvas.1
+            && gles.IsTexture(texture) == gles11::TRUE;
+        if reusable {
+            gles.BindTexture(gles11::TEXTURE_2D, texture);
+        } else {
+            if texture != 0 && gles.IsTexture(texture) == gles11::TRUE {
+                gles.DeleteTextures(1, &texture);
+            }
+            texture = 0;
+            gles.GenTextures(1, &mut texture);
+            gles.BindTexture(gles11::TEXTURE_2D, texture);
+            let zeros = vec![0u8; (canvas.0 * canvas.1 * 4) as usize];
+            gles.TexImage2D(
+                gles11::TEXTURE_2D,
+                0,
+                gles11::RGBA as _,
+                canvas.0 as _,
+                canvas.1 as _,
+                0,
+                gles11::RGBA,
+                gles11::UNSIGNED_BYTE,
+                zeros.as_ptr() as *const _,
+            );
+            // NPOT 画布:iOS 原生 GLES1 只有 CLAMP_TO_EDGE + 非 mipmap 过滤时才完整,否则采样成纯白。
+            gles.TexParameteri(gles11::TEXTURE_2D, gles11::TEXTURE_MIN_FILTER, gles11::LINEAR as _);
+            gles.TexParameteri(gles11::TEXTURE_2D, gles11::TEXTURE_MAG_FILTER, gles11::LINEAR as _);
+            gles.TexParameteri(gles11::TEXTURE_2D, gles11::TEXTURE_WRAP_S, gles11::CLAMP_TO_EDGE as _);
+            gles.TexParameteri(gles11::TEXTURE_2D, gles11::TEXTURE_WRAP_T, gles11::CLAMP_TO_EDGE as _);
+        }
+        if width > 0 && height > 0 {
+            gles.TexSubImage2D(
+                gles11::TEXTURE_2D,
+                0,
+                x as _,
+                y as _,
+                width as _,
+                height as _,
+                gles11::RGBA,
+                gles11::UNSIGNED_BYTE,
+                pixels.as_ptr() as *const _,
+            );
+        }
+        gles.PixelStorei(gles11::UNPACK_ALIGNMENT, old_unpack_alignment);
+        gles.BindTexture(gles11::TEXTURE_2D, old_texture_2d);
+        OVERLAY_TEX.with(|c| c.set((texture, canvas.0, canvas.1, active, content)));
+    } else {
+        OVERLAY_TEX.with(|c| c.set((texture, cached_w, cached_h, active, content)));
+    }
+    log_once!("[合成] 直接上屏时叠加小浮层(公告板正文、搜索框等)");
+    true
+}
+
+/// 合成器要重新出画面(弹窗、输入框盖上来)而上一帧是直接上屏的:图层里没有那一帧的像素,先从游戏的渲染缓冲
+/// 补读一份,否则底下会闪一帧旧画面或黑屏。运行循环里合成排在游戏画下一帧之前,渲染缓冲里正是屏幕上那一帧。
+pub fn refresh_direct_frame(env: &mut Environment) {
+    let Some((renderbuffer, layer)) = env.framework_state.opengles.direct_frame.take() else {
+        return;
+    };
+    let Some(context) = *env
+        .framework_state
+        .opengles
+        .current_ctx_for_thread(env.current_thread)
+    else {
+        return;
+    };
+    let still_bound = env
+        .objc
+        .borrow::<EAGLContextHostObject>(context)
+        .renderbuffer_drawable_bindings
+        .borrow()
+        .get(&renderbuffer)
+        == Some(&layer);
+    if !still_bound {
+        return;
+    }
+    let pixels_vec = get_pixels_vec_for_presenting(env, layer);
+    let (pixels_vec, width, height) = {
+        let mut gles = super::sync_context(
+            &mut env.framework_state.opengles,
+            &mut env.objc,
+            env.window.as_mut().unwrap(),
+            env.current_thread,
+        );
+        unsafe {
+            let old: GLuint = get_int(gles.as_mut(), gles11::RENDERBUFFER_BINDING_OES) as _;
+            gles.BindRenderbufferOES(gles11::RENDERBUFFER_OES, renderbuffer);
+            let result = read_renderbuffer(gles.as_mut(), pixels_vec);
+            gles.BindRenderbufferOES(gles11::RENDERBUFFER_OES, old);
+            result
+        }
+    };
+    present_pixels(env, layer, pixels_vec, width, height);
+}
+
+/// 每分钟往日志里记一次平均帧率和走了哪条路,玩家反馈「卡」时日志里才有数字可看。
+fn log_frame_rate(direct: bool) {
+    use std::cell::Cell;
+    thread_local! {
+        /// (起点, 上一帧, 直接上屏帧数, 经合成器帧数)
+        static STATS: Cell<Option<(Instant, Instant, u32, u32)>> = const { Cell::new(None) };
+    }
+    let now = Instant::now();
+    // 隔了 5 秒以上没有新帧(切过后台)就重新计。
+    let (start, _, mut directs, mut composed) = STATS
+        .with(|s| s.get())
+        .filter(|&(_, last, ..)| now.duration_since(last) < Duration::from_secs(5))
+        .unwrap_or((now, now, 0, 0));
+    if direct {
+        directs += 1;
+    } else {
+        composed += 1;
+    }
+    let seconds = now.duration_since(start).as_secs_f32();
+    if seconds < 60.0 {
+        STATS.with(|s| s.set(Some((start, now, directs, composed))));
+        return;
+    }
+    log!(
+        "[帧率] 最近 {:.0} 秒平均 {:.1} 帧/秒(直接上屏 {} 帧,经合成器 {} 帧)",
+        seconds,
+        (directs + composed) as f32 / seconds,
+        directs,
+        composed
+    );
+    STATS.with(|s| s.set(Some((now, now, 0, 0))));
 }

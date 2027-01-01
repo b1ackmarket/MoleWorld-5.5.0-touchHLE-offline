@@ -6,7 +6,7 @@
 # Build the device executable first:
 #   SB=$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin
 #   BOOST_ROOT=/opt/homebrew CMAKE_PREFIX_PATH=/opt/homebrew \
-#     CMAKE_POLICY_VERSION_MINIMUM=3.5 IPHONEOS_DEPLOYMENT_TARGET=13.0 \
+#     CMAKE_POLICY_VERSION_MINIMUM=3.5 IPHONEOS_DEPLOYMENT_TARGET=15.0 \
 #     RUSTC=$SB/rustc $SB/cargo build --release --target aarch64-apple-ios --bin touchHLE
 # Then run this from the touchHLE dir: dev-scripts/make-ios-ipa.sh
 set -euo pipefail
@@ -47,7 +47,7 @@ cp touchHLE_default_options.txt "$APP/"
 #      多 arm-slice 的 fat、touchHLE 正常加载,证明其 Mach-O 加载器按 arch 选 slice)。
 STUBC="$STAGE/_stub.c"; STUB="$STAGE/_arm64stub.dylib"
 echo 'static int _mw_a64=1; int _mw_a64_keep(void){return _mw_a64;}' > "$STUBC"
-xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=13.0 -dynamiclib -o "$STUB" "$STUBC"
+xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 -dynamiclib -o "$STUB" "$STUBC"
 for dylib in "$APP"/touchHLE_dylibs/*.dylib; do
 	lipo "$dylib" "$STUB" -create -output "$dylib.fat" && mv "$dylib.fat" "$dylib"
 done
@@ -57,7 +57,8 @@ rm -f "$STUB" "$STUBC"
 #    ios_entry() 读 <bundle>/MoleWorld.ipa,BundleData 直接就地解 zip。
 rm -rf _game_stage && mkdir -p _game_stage/Payload
 cp -R "$GAME_APP" "_game_stage/Payload/MoleWorld.app"
-find "_game_stage/Payload/MoleWorld.app" \( -name "*.decoded.plist" -o -name ".DS_Store" \) -delete || true
+# 本机的游戏目录里可能放着逆向数据库等文件,一起打进去玩家要多下几十兆
+find "_game_stage/Payload/MoleWorld.app" \( -name "*.decoded.plist" -o -name ".DS_Store" -o -name "*.i64" -o -name "*.bak" -o -name "*.orig" -o -name "hs_err_pid*.log" \) -delete || true
 ( cd _game_stage && zip -r -X -0 -q "$TOUCHHLE_DIR/$APP/MoleWorld.ipa" Payload )
 rm -rf _game_stage
 
@@ -82,11 +83,30 @@ cat > "$APP/Info.plist" <<'PLIST'
 	<key>CFBundlePackageType</key>         <string>APPL</string>
 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 	<key>LSRequiresIPhoneOS</key>          <true/>
-	<key>MinimumOSVersion</key>            <string>13.0</string>
+	<key>MinimumOSVersion</key>            <string>15.0</string>
 	<key>UIRequiresFullScreen</key>        <true/>
+	<!-- 不写这个键,iOS 17 起等于 true:鼠标、触控板的点击不再当手指送来,位置会错 -->
+	<key>UIApplicationSupportsIndirectInputEvents</key> <false/>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key> <false/>
+		<key>UISceneConfigurations</key>
+		<dict>
+			<key>UIWindowSceneSessionRoleApplication</key>
+			<array>
+				<dict>
+					<key>UISceneConfigurationName</key> <string>SDLSceneConfiguration</string>
+					<key>UISceneDelegateClassName</key> <string>SDLUIKitSceneDelegate</string>
+				</dict>
+			</array>
+		</dict>
+	</dict>
+	<key>UIStatusBarHidden</key>           <true/>
 	<!-- [MoleWorld iOS] 让 Documents 目录在「文件」app 里可见(日志+存档导入导出) -->
 	<key>UIFileSharingEnabled</key>        <true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key> <true/>
+	<key>NSMotionUsageDescription</key> <string>在「左左右右」小游戏中感应设备倾斜，控制角色方向。</string>
+	<key>NSPhotoLibraryAddUsageDescription</key> <string>把你在游戏里拍的照片存进相册</string>
 	<key>CFBundleSupportedPlatforms</key>  <array><string>iPhoneOS</string></array>
 	<key>UIDeviceFamily</key>              <array><integer>1</integer><integer>2</integer></array>
 	<key>UILaunchScreen</key>              <dict/>

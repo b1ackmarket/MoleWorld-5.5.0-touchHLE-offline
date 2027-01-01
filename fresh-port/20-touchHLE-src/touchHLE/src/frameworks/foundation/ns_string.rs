@@ -938,6 +938,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     let res = from_rust_string(env, res);
     let res = autorelease(env, res);
 
+    // [MoleWorld] 上面造出来的已经是 _touchHLE_NSString,接收者就是 NSString 时直接返回它;
+    // 再走 stringWithString: 只会逐码元拷出一个一模一样的新对象,自动释放池里也多挂一个。
+    if this == env.objc.get_known_class("NSString", &mut env.mem) {
+        return res;
+    }
+
     // This will return _touchHLE_NSString or _touchHLE_NSMutableString
     msg![env; this stringWithString:res]
 }
@@ -1204,6 +1210,13 @@ pub const CLASSES: ClassExports = objc_classes! {
     // [扫描修 2026-09-15] F8-4:原来两个 assert 要求全 ASCII,中文串一比较就整机 panic。
     // 本地化排序规则仍未实现,退化为字面比较(ASCII 输入的结果与原来一致)。
     msg![env; this compare:other]
+}
+
+- (NSComparisonResult)localizedCaseInsensitiveCompare:(id)other  { // NSString*
+    // TODO: same as localizedCompare
+    assert!(to_rust_string(env, this).is_ascii());
+    assert!(to_rust_string(env, other).is_ascii());
+    msg![env; this caseInsensitiveCompare:other]
 }
 
 - (NSComparisonResult)compare:(id)other { // NSString*
