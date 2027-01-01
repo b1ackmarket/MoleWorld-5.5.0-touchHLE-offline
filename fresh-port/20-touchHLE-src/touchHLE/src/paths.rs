@@ -109,22 +109,29 @@ impl ResourceFile {
 
 /// [MoleWorld iOS] 从 bundle 根的 touchHLE_dylibs.zip 里按 basename 提取一个 guest 动态库
 /// 到可写临时目录并打开(见 ResourceFile::open 的注释)。提取结果缓存,后续直接复用。
+/// [2026-10-06 第十轮 R10-A4] 缓存只在大小与 zip 里的条目一致时才复用:以前只看文件在不在,
+/// 换包后(例如 84c3b4b 把 libz 从 209632 字节换成 53452 字节)会一直用旧版本;写缓存改为同目录临时文件
+/// + 改名,解压到一半被杀不会留下截断的库。
 #[cfg(not(target_os = "android"))]
 fn open_from_dylibs_zip(base: &Path, path: &str) -> Option<std::fs::File> {
     let name = Path::new(path).file_name()?.to_str()?;
     let cache = std::env::temp_dir().join("touchHLE_dylibs").join(name);
-    if cache.is_file() {
-        return std::fs::File::open(&cache).ok();
-    }
     let zip_file = std::fs::File::open(base.join("touchHLE_dylibs.zip")).ok()?;
     let mut archive = zip::ZipArchive::new(zip_file).ok()?;
     let mut entry = archive.by_name(name).ok()?;
+    if std::fs::metadata(&cache).is_ok_and(|m| m.is_file() && m.len() == entry.size()) {
+        return std::fs::File::open(&cache).ok();
+    }
     let mut buf = Vec::new();
     entry.read_to_end(&mut buf).ok()?;
     if let Some(dir) = cache.parent() {
         std::fs::create_dir_all(dir).ok()?;
     }
-    std::fs::write(&cache, &buf).ok()?;
+    let tmp = cache.with_file_name(format!("{}.tmp{}", name, std::process::id()));
+    if std::fs::write(&tmp, &buf).is_err() || std::fs::rename(&tmp, &cache).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
     std::fs::File::open(&cache).ok()
 }
 impl std::fmt::Debug for ResourceFile {
@@ -155,6 +162,60 @@ pub const WALLPAPER_FILES: &[&str] = &[
 /// Name of the directory where touchHLE will store sandboxed app data, e.g.
 /// the `Documents` directory.
 pub const SANDBOX_DIR: &str = "touchHLE_sandbox";
+
+/// [2026-10-05 联机/单机存档分家] 联机模式(`--allow-network-access`)的存档沙盒放在 `<bundle id>-online`,
+/// 与单机沙盒 `<bundle id>` 互不覆盖:以前联机登录选「云端存档」会把单机进度整份盖掉;单机档还可能带作弊
+/// 进度,也不该在联机比对框里被选成「本机存档」传上服务器。目录在建文件系统时定一次([decide_online_sandbox]),
+/// 之后所有按宿主路径读写存档的地方(单实例锁、主档备份、扩地对账、新号补存默认地图)都经 [sandbox_dir] 取。
+static ONLINE_SANDBOX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 命令行(含应用选择器追加的参数)里有没有 `--allow-network-access`。lib.rs 在建文件系统前登记。
+static CMDLINE_ONLINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const ONLINE_FLAG: &str = "--allow-network-access";
+const ONLINE_SANDBOX_SUFFIX: &str = "-online";
+
+/// lib.rs 在建文件系统之前登记命令行参数(应用专属选项文件此时还没读,由 [decide_online_sandbox] 自己读)。
+pub fn note_cmdline_options(args: &[String]) {
+    let on = args.iter().any(|a| a == ONLINE_FLAG);
+    CMDLINE_ONLINE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 建文件系统时调用:命令行或两份选项文件(与 lib.rs 应用选项同源)里给这个应用开了联网,就用联机沙盒。
+pub fn decide_online_sandbox(bundle_id: &str) -> bool {
+    let from_file = |file: Box<dyn Read + '_>| {
+        crate::options::get_options_from_file(file, bundle_id)
+            .ok()
+            .flatten()
+            .is_some_and(|o| o.split_ascii_whitespace().any(|a| a == ONLINE_FLAG))
+    };
+    let mut on = CMDLINE_ONLINE.load(std::sync::atomic::Ordering::Relaxed);
+    if !on {
+        if let Ok(mut f) = ResourceFile::open(DEFAULT_OPTIONS_FILE) {
+            on = from_file(Box::new(f.get()));
+        }
+    }
+    if !on {
+        if let Ok(f) = std::fs::File::open(user_data_base_path().join(USER_OPTIONS_FILE)) {
+            on = from_file(Box::new(f));
+        }
+    }
+    ONLINE_SANDBOX.store(on, std::sync::atomic::Ordering::Relaxed);
+    on
+}
+
+/// 当前用的是不是联机沙盒。
+pub fn online_sandbox() -> bool {
+    ONLINE_SANDBOX.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 这个应用的宿主沙盒目录(下面是 Documents / Library / tmp):单机 `<bundle id>`,联机 `<bundle id>-online`。
+pub fn sandbox_dir(bundle_id: &str) -> PathBuf {
+    let name = if online_sandbox() {
+        format!("{bundle_id}{ONLINE_SANDBOX_SUFFIX}")
+    } else {
+        bundle_id.to_string()
+    };
+    user_data_base_path().join(SANDBOX_DIR).join(name)
+}
 
 /// Get a platform-specific base path needed for accessing touchHLE's
 /// user-modifiable files. This is empty on platforms other than Android.
@@ -203,6 +264,20 @@ pub fn user_data_base_path() -> Cow<'static, Path> {
         }
         Cow::from(Path::new("."))
     }
+}
+
+/// [2026-12-24 第二十轮] 拍的照片放哪。macOS 的 .app 版数据目录在默认隐藏的「资源库」里,玩家找不到,改放系统「图片」文件夹;
+/// 其余平台放数据目录的 screenshots(Windows、Linux 就在游戏文件夹里;安卓、iOS 再由系统接口交给相册)。
+pub fn photos_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if get_macos_bundled_resources_path().is_some() {
+            if let Some(home) = std::env::var_os("HOME") {
+                return PathBuf::from(home).join("Pictures").join("摩尔庄园HD");
+            }
+        }
+    }
+    user_data_base_path().join("screenshots")
 }
 
 /// Get a URI that can be used to open a file manager or similar for the path

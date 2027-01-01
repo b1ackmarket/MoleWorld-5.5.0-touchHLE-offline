@@ -26,7 +26,19 @@ use crate::abi::{CallFromGuest, GuestFunction};
 /// No-op host function used to make calls to unimplemented guest functions
 /// non-fatal (MoleWorld offline port). Defined at module scope so its address is
 /// genuinely `'static` and doesn't entangle the borrow inference of callers.
-fn unimplemented_func_noop(_env: &mut Environment) {}
+///
+/// [2026-10-05 第九轮 R9-A1] 返回前把 r0/r1 清零,让日志里的「returns 0」成真。原来什么都不写,
+/// 调用方拿到的是调用前的 r0:InMobi 的 -[IMNiceParamsMgr collectNiceParams] 在 0x4497da `movs r0,#5`
+/// 后调 CNCopySupportedInterfaces,空桩「返回」5,0x4497e8 的判空没拦住,当成接口数组去读
+/// kCNNetworkInfoKeySSID(未绑定的非懒加载槽 = 0)→ 0x449824 读 0 地址崩溃。新号第一次切后台回前台
+/// 时 InMobi 就会在后台线程跑这条,整个游戏闪退。返回 NULL 正是真机没连 Wi-Fi 时的原版分支
+/// (跳到 0x4499e6 跳过 Wi-Fi 采集)。r0/r1 按 AAPCS 本就是调用方不保留的寄存器,对返回 void 的
+/// 函数(如 SCNetworkReachabilityUnscheduleFromRunLoop)清零没有影响。
+fn unimplemented_func_noop(env: &mut Environment) {
+    let regs = env.cpu.regs_mut();
+    regs[0] = 0;
+    regs[1] = 0;
+}
 static UNIMPLEMENTED_FUNC_NOOP: fn(&mut Environment) = unimplemented_func_noop;
 use crate::cpu::Cpu;
 use crate::frameworks::foundation::ns_string;
@@ -34,6 +46,7 @@ use crate::mach_o::{MachO, SectionType};
 use crate::mem::{ConstVoidPtr, GuestUSize, Mem, MutPtr, MutVoidPtr, Ptr};
 use crate::objc::{nil, ClassExports, ObjC};
 use crate::Environment;
+use rustc_hash::FxHashMap;
 use std::collections::HashMap;
 
 pub use dylib_list::DYLIB_LIST;
@@ -206,7 +219,7 @@ fn encode_a32_svc(imm: u32) -> u32 {
     assert!(imm & 0xff000000 == 0);
     imm | 0xef000000
 }
-fn encode_a32_ret() -> u32 {
+pub fn encode_a32_ret() -> u32 {
     0xe12fff1e
 }
 fn encode_a32_trap() -> u32 {
@@ -237,7 +250,8 @@ pub struct Dyld {
     return_to_host_routine: Option<GuestFunction>,
     thread_exit_routine: Option<GuestFunction>,
     constants_to_link_later: Vec<(MutPtr<ConstVoidPtr>, &'static HostConstant)>,
-    non_lazy_host_functions: HashMap<&'static str, GuestFunction>,
+    /// 键只来自 [Self::create_proc_address_no_inval] 在导出表里查到的静态名字。
+    non_lazy_host_functions: FxHashMap<&'static str, GuestFunction>,
 }
 
 impl Dyld {
@@ -266,7 +280,7 @@ impl Dyld {
             return_to_host_routine: None,
             thread_exit_routine: None,
             constants_to_link_later: Vec::new(),
-            non_lazy_host_functions: HashMap::new(),
+            non_lazy_host_functions: FxHashMap::default(),
         }
     }
 
@@ -539,8 +553,9 @@ impl Dyld {
         // makes the log output much less spammy.
         // [扫描修 2026-09-15] F10-4:一轮启动这里 135 行 + 下面 non-lazy 132 行(同一批 CFNetwork/UTType/
         // MPMoviePlayer 通知/NSHTTPCookie* 等未实现常量,各打一行)占整份日志 40%,把真正的告警冲到中间。
-        // 逐条(带地址)降为 log_dbg!,每个二进制末尾各汇总一行「个数 + 排好序的符号名清单」,
-        // 排查缺失符号时仍能直接看到名字。
+        // 逐条(带地址)降为 log_dbg!,每个二进制末尾只汇总一行个数。
+        // [2026-12-24 第二十轮] 汇总行里原来还带着符号名清单,两行各三千多字,占玩家日志一半,终端里是满屏的符号。
+        // 主程序永远是同一个,名单不会因人而异,也降为 log_dbg!。
         let mut unhandled_relocation_names: Vec<&str> = unhandled_relocations.keys().copied().collect();
         unhandled_relocation_names.sort_unstable();
         for (name, addrs) in unhandled_relocations {
@@ -557,11 +572,11 @@ impl Dyld {
         }
         if !unhandled_relocation_names.is_empty() {
             log!(
-                "Warning: {} unhandled external relocations in {:?} (addresses: enable log_dbg for touchHLE::dyld): {:?}",
+                "Note: {} external symbols in {:?} are not implemented (names: enable log_dbg for touchHLE::dyld)",
                 unhandled_relocation_names.len(),
                 bin.name,
-                unhandled_relocation_names
             );
+            log_dbg!("{:?}", unhandled_relocation_names);
         }
 
         let Some(ptrs) = bin.get_section(SectionType::NonLazySymbolPointers) else {
@@ -626,8 +641,8 @@ impl Dyld {
         if !unhandled_non_lazy_symbols.is_empty() {
             unhandled_non_lazy_symbols.sort_unstable();
             unhandled_non_lazy_symbols.dedup();
-            log!(
-                "Warning: {} unhandled non-lazy symbols in \"{}\" (addresses: enable log_dbg for touchHLE::dyld): {:?}",
+            log_dbg!(
+                "Warning: {} unhandled non-lazy symbols in \"{}\": {:?}",
                 unhandled_non_lazy_symbols.len(),
                 bin.name,
                 unhandled_non_lazy_symbols
@@ -921,7 +936,9 @@ impl Dyld {
     /// Returns an already-created proc-address trampoline for `symbol`, if one
     /// exists, without creating a new one or touching the i-cache.
     fn lookup_cached_proc_address(&self, symbol: &str) -> Option<GuestFunction> {
-        let &(symbol, _) = search_host_dylibs(|dylib| dylib.function_exports, symbol)?;
+        // PERF: 直接查表。以前先拿名字去宿主库的导出表里逐条比字符串,换成静态名字再来查;表里的键
+        // 本来就是那些静态名字(见 create_proc_address_no_inval),查到查不到结果都一样。热路径是
+        // -[NSObject methodForSelector:]:"_objc_msgSend" 排在全部 libc 导出之后,每次要先比四百多条。
         self.non_lazy_host_functions.get(symbol).copied()
     }
 

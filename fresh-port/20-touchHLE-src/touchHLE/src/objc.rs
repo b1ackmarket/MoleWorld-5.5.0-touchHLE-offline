@@ -77,12 +77,6 @@ pub struct ObjC {
     ///
     /// If an object isn't in this map, we will consider it not to exist.
     objects: FxHashMap<id, HostObjectEntry>,
-    /// [MoleWorld iOS · 性能] 方法解析缓存:(起始类, 选择子, 是否 objc_msgSendSuper2) → 实现所在的类
-    /// (nil = 整条链都没有)。派发时先查它,命中即省掉沿超类链逐级查表。`method_cache_epoch` 与
-    /// [crate::objc::methods::METHOD_TABLE_EPOCH] 不一致时整表作废(方法表有变动,只发生在加载期)。
-    /// (合并注:与 main 统一用 rustc_hash 的 FxHashMap,算法与 iOS 自带 crate::fxhash 同款。)
-    pub(super) method_cache: FxHashMap<(u32, u32, bool), Class>,
-    pub(super) method_cache_epoch: u32,
 
     /// Known classes.
     ///
@@ -100,18 +94,23 @@ pub struct ObjC {
     /// channel is needed.
     message_type_info: Option<(std::any::TypeId, &'static str)>,
 
-    /// [MoleWorld offline port] Precomputed interned SELs for the offline-hook
-    /// block in `objc::messages::objc_msgSend_inner`. Filled once, lazily, on
-    /// the first dispatch (see `ObjC::is_mole_hook_sel`). Lets the hot path
-    /// reject the overwhelmingly-common non-hook selector with a few integer
-    /// (pointer) comparisons instead of a chain of guest-cstr reads + strcmps.
-    mole_hook_sels: Option<Vec<SEL>>,
+    /// 消息派发缓存,见 [messages::MessageCache]。
+    message_cache: messages::MessageCache,
+
+    /// 宽屏布局和触摸共用的选择子，随当前游戏环境一起释放。
+    pub(crate) ui43_sels: Option<crate::mole_cheats::Ui43Sels>,
+    // 宽屏底图检查。只记当前运行环境中上一次子节点的类及其判断结果。
+    pub(crate) ui43_last_sprite_class: Option<(Class, bool)>,
+
+    /// Objects whose `dealloc` is currently running, and whether their memory
+    /// should be freed once it returns. See [ObjC::begin_dealloc].
+    deallocating: Vec<(id, bool)>,
 }
 
 impl ObjC {
-    /// [性能观测] 当前活着的 objc 对象数(host 侧对象表大小)。
-    /// (合并复核:唯一调用点 mole_perf::tick 只在 iOS / 解释器构建上调,桌面上不用它,免未使用告警。)
-    #[cfg_attr(not(any(target_os = "ios", feature = "cpu_interpreter")), allow(dead_code))]
+    /// [性能观测] 当前活着的 objc 对象数(host 侧对象表大小)。调用点:mole_perf::tick(iOS / 解释器构建),
+    /// 以及 [2026-11-07 第十九轮] 主线的无头命令 `dev objs`(衡量触摸事件对象是否泄漏,比进程常驻内存准)。
+    /// 合并主线时两边各有一份同样的实现,保留这一份。
     pub fn object_count(&self) -> usize {
         self.objects.len()
     }
@@ -119,14 +118,34 @@ impl ObjC {
         ObjC {
             selectors: FxHashMap::default(),
             objects: FxHashMap::default(),
-            method_cache: FxHashMap::default(),
-            method_cache_epoch: 0,
             classes: FxHashMap::default(),
             sync_mutexes: FxHashMap::default(),
             initializer_threads: FxHashMap::default(),
             message_type_info: None,
-            mole_hook_sels: None,
+            message_cache: Default::default(),
+            ui43_sels: None,
+            ui43_last_sprite_class: None,
+            deallocating: Vec::new(),
         }
+    }
+
+    /// [2026-12-14] 诊断:对象表里所有对象的地址(dev objhist 用,找出两次调用之间新出现的对象)。
+    pub fn object_ids(&self) -> Vec<id> {
+        self.objects.keys().copied().collect()
+    }
+    /// [2026-12-14] 诊断:按类名统计对象表(dev objhist 用,找泄漏的是哪一类对象)。
+    pub fn object_class_histogram(&self, mem: &crate::mem::Mem) -> std::collections::HashMap<String, usize> {
+        let mut h = std::collections::HashMap::new();
+        for &obj in self.objects.keys() {
+            let name = if self.classes.values().any(|&c| c == obj) {
+                "(类对象)".to_string()
+            } else {
+                let isa = Self::read_isa(obj, mem);
+                self.try_get_class_name(isa).unwrap_or("?").to_string()
+            };
+            *h.entry(name).or_insert(0) += 1;
+        }
+        h
     }
 }
 
@@ -222,7 +241,10 @@ const FUNCTIONS: FunctionExports = &[
     export_c_func!(objc_retainAutorelease(_)),
     export_c_func!(objc_retainAutoreleaseReturnValue(_)),
     export_c_func!(objc_storeStrong(_, _)),
-    export_c_func!(objc_msgSend(_, _)),
+    {
+        use messages::guest_send;
+        crate::dyld::export_c_func_aliased!("objc_msgSend", guest_send(_, _))
+    },
     export_c_func!(objc_msgSend_stret(_, _, _)),
     export_c_func!(objc_msgSendSuper2(_, _)),
     export_c_func!(objc_getClass(_)),

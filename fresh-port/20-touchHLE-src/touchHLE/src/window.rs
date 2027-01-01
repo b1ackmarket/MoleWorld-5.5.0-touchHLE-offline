@@ -12,6 +12,8 @@
 //! window system interaction in general, because it is assumed only one window
 //! will be needed for the runtime of the app.
 
+mod motion;
+
 use crate::gles::present::present_frame;
 use crate::gles::{create_gles1_ctx_no_parent_stack, GLESContext, GLES};
 use crate::image::Image;
@@ -53,7 +55,7 @@ impl DeviceFamily {
             return sz;
         }
         // [MoleWorld 智能分辨率] 第二层:--fill-screen 时由 Window::new 按目标屏宽高比自动算的 guest 逻辑屏。
-        if let Some(&sz) = AUTO_PORTRAIT.get() {
+        if let Some(sz) = auto_portrait() {
             return sz;
         }
         match self {
@@ -63,9 +65,96 @@ impl DeviceFamily {
     }
 }
 
-/// [MoleWorld 智能分辨率] 自动适配(--fill-screen)时,Window::new 按目标屏宽高比
-/// 算好的 guest portrait 逻辑屏。
-static AUTO_PORTRAIT: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+/// [MoleWorld 智能分辨率] 自动适配(--fill-screen)时按屏幕宽高比算好的 guest portrait 逻辑屏:(短 << 32) | 长,0 = 没有。
+/// [2026-12-24 第二十轮] 从「启动时算一次」改成可更新:手机、平板的画布由系统定,建窗之后还可能变(先竖后横、信箱窗口、
+/// 分屏),见 [Window::fit_logical_screen_to_canvas]。
+static AUTO_PORTRAIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn auto_portrait() -> Option<(u32, u32)> {
+    match AUTO_PORTRAIT.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        v => Some(((v >> 32) as u32, v as u32)),
+    }
+}
+
+/// 按 `width`×`height`(像素或点都行,只看比例)算自动铺屏的逻辑屏并存下。
+fn set_auto_portrait(device_family: DeviceFamily, width: u32, height: u32, source: &str) {
+    let (long, short) = (width.max(height), width.min(height));
+    if short == 0 {
+        return;
+    }
+    let base_short = match device_family {
+        DeviceFamily::iPad => 768u32,
+        DeviceFamily::iPhone => 320u32,
+    };
+    let (pw, ph) = compute_fill_portrait(base_short, long, short);
+    let packed = (u64::from(pw) << 32) | u64::from(ph);
+    AUTO_PORTRAIT.store(packed, std::sync::atomic::Ordering::Relaxed);
+    log!(
+        "[MOLE-RES] 自动铺屏适配:{} {}x{} → guest 逻辑屏 portrait={}x{}(landscape={}x{}, 比例上限={:.3})",
+        source, width, height, pw, ph, ph, pw, fill_max_aspect()
+    );
+}
+
+/// 游戏已经读过屏幕尺寸(-[UIScreen bounds]):之后 cocos2d 按它定死 winSize 和所有布局,逻辑屏不能再悄悄换。
+static SCREEN_SIZE_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn mark_screen_size_used() {
+    SCREEN_SIZE_USED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 只用于桌面测试:MOLE_TEST_CANVAS=宽x高 → 窗口按这个大小建,画面与触摸走手机、平板那套(见 [system_sized_canvas]),
+/// 截帧截整块画布。用来在电脑上逐个验证各机型的屏幕比例。
+fn test_canvas() -> Option<(u32, u32)> {
+    static V: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        if cfg!(any(target_os = "ios", target_os = "android")) {
+            return None;
+        }
+        let v = std::env::var("MOLE_TEST_CANVAS").ok()?;
+        let (w, h) = v.split_once('x')?;
+        Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+    })
+}
+pub fn test_canvas_active() -> bool {
+    test_canvas().is_some()
+}
+
+/// 当前 window scene 的宽高(点)。SDL 补丁 MoleWorld_UIKit_GetActiveSceneSize。
+#[cfg(target_os = "ios")]
+fn ios_scene_size() -> Option<(u32, u32)> {
+    extern "C" {
+        fn MoleWorld_UIKit_GetActiveSceneSize(w: *mut i32, h: *mut i32) -> i32;
+    }
+    let (mut w, mut h) = (0i32, 0i32);
+    (unsafe { MoleWorld_UIKit_GetActiveSceneSize(&mut w, &mut h) } == 1 && w > 0 && h > 0)
+        .then_some((w as u32, h as u32))
+}
+
+/// 手机、平板:画布就是系统给这个应用的整块屏幕或窗口,比例由系统说了算(折叠屏开合、分屏、小窗、iPad 窗口),
+/// 不像桌面窗口是玩家自己拖出来的,所以比例对不上时不能拉伸变形。
+fn system_sized_canvas() -> bool {
+    cfg!(any(target_os = "ios", target_os = "android")) || test_canvas_active()
+}
+
+/// 手机、平板上画布比例与游戏逻辑比例相差在此以内仍然拉伸铺满,超出才等比居中加补边。
+/// [2026-10-24 真机反馈] iPhone Duo 开合只差约 2.3%,拉伸后肉眼几乎看不出,远比两条灰边顺眼(用户明确不要灰边)。
+/// 华为 Pura X Max 开合差 3.3%~3.4%,同样按拉伸处理,所以取 3.5%。
+const CANVAS_STRETCH_TOLERANCE: f32 = 0.035;
+
+/// 运行中重新排版(见 mole_reflow)要重新载入村庄,门槛比补边高:横画布差 6%、竖画布差 20% 以上才值得。
+/// 普通手机给导航栏、刘海让位最多差 5.6%,iPad 横竖切换差 7.4%(竖画布),都不触发。
+const REFLOW_MIN_GAIN_WIDE: f32 = 0.06;
+const REFLOW_MIN_GAIN_TALL: f32 = 0.20;
+
+/// 桌面全屏铺屏的同一个余量放得更宽:逻辑屏按整块屏幕算,刘海屏的 MacBook 全屏时可用区域会矮约 4%,照旧铺满;
+/// 只有 32:9 这类远超比例上限的屏幕才等比居中。
+const DESKTOP_STRETCH_TOLERANCE: f32 = 0.10;
+
+/// 铺屏模式:画布比例偏离逻辑比例而改为等比放置时(见 [Window::viewport]),present 给空出来的边做环境补边。
+/// 桌面窗口总是铺满、没有空边,只有 32:9 之类的屏幕全屏时才用得到。
+pub fn canvas_letterbox_active() -> bool {
+    custom_guest_size_active()
+}
 
 /// [MoleWorld 智能分辨率] CLI `--logical-size=WxH` 显式指定的 guest portrait 逻辑屏(点,已归一
 /// 成 portrait=(短,长))。优先级高于 --fill-screen 自动算的尺寸。由 [apply_cli_resolution] 写入。
@@ -148,14 +237,72 @@ fn compute_fill_portrait(base_short: u32, long: u32, short: u32) -> (u32, u32) {
     };
     let aspect = raw.clamp(4.0 / 3.0, fill_max_aspect());
     let landscape_long = ((base_short as f32) * aspect).round() as u32;
+    // [2026-10-07 第十一轮 R11-P2-6] 只比 4:3 多不到 1 个逻辑点的屏幕按 4:3 处理:12.9 英寸 iPad Pro(1366×1024)
+    // 的比例 1.333984375 × 768 = 1024.5 → 1025,被 is_widescreen 当成宽屏,4:3 设备走了 UI43 虚拟化(偏移 0.5 点、
+    // 居中直接跳过)和宽版底图重定向那套。贴回 4:3 后走原版 1024×768 路径。
+    let four_three_long = ((base_short as f32) * 4.0 / 3.0).round() as u32;
+    let landscape_long = if landscape_long <= four_three_long + 1 {
+        four_three_long
+    } else {
+        landscape_long
+    };
     (base_short, landscape_long)
+}
+
+/// 竖着的画布一般是手机还没转成横屏,等它转过来就好;比整块屏幕还瘦长的只能是窄窗口(iPad 窗口、平板和折叠屏的分屏),
+/// 不会再转,横屏画面在里面按 4:3 排版最大。
+fn is_narrow_window(video_ctx: &sdl2::VideoSubsystem, w: u32, h: u32) -> bool {
+    video_ctx.display_bounds(0).is_ok_and(|db| {
+        let (long, short) = (db.width().max(db.height()), db.width().min(db.height()));
+        h as f32 / w as f32 > long as f32 / short as f32 * 1.02
+    })
+}
+
+/// [2026-10-07 第十一轮 R11-H-1] 桌面窗口模式:窗口按 1024×768 客户区建、按整块屏幕(含任务栏)居中,程序也不声明高分屏感知。
+/// Windows 笔记本常见的 1920×1080@150% 缩放下逻辑屏只有 1280×720,比 768 的客户区还矮,标题栏跑到屏幕外,顶部或底部
+/// 一条被屏幕边缘/任务栏挡住(拖不动窗口、看不到底部按钮)。这里建窗后取窗口所在屏的可用区域(扣任务栏/菜单栏)与边框
+/// 尺寸:放得下就不动;放不下就按原比例把客户区缩到放得下,再在可用区域内居中。画面缩放与触摸换算本来就按 drawable_size
+/// 跟随窗口大小,不受影响。iOS/安卓不走窗口模式分支。
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn fit_window_into_usable_area(video_ctx: &sdl2::VideoSubsystem, window: &mut sdl2::video::Window) {
+    let Ok(display) = window.display_index() else {
+        return;
+    };
+    let Ok(usable) = video_ctx.display_usable_bounds(display) else {
+        return;
+    };
+    let (top, left, bottom, right) = window.border_size().unwrap_or((0, 0, 0, 0));
+    let (w, h) = window.size();
+    let border_w = u32::from(left) + u32::from(right);
+    let border_h = u32::from(top) + u32::from(bottom);
+    let avail_w = usable.width().saturating_sub(border_w);
+    let avail_h = usable.height().saturating_sub(border_h);
+    if w == 0 || h == 0 || avail_w == 0 || avail_h == 0 || (w <= avail_w && h <= avail_h) {
+        return;
+    }
+    let scale = (avail_w as f64 / w as f64).min(avail_h as f64 / h as f64);
+    let new_w = ((w as f64 * scale).floor() as u32).max(256);
+    let new_h = ((h as f64 * scale).floor() as u32).max(192);
+    if window.set_size(new_w, new_h).is_err() {
+        return;
+    }
+    let x = usable.x() + (usable.width().saturating_sub(new_w + border_w) / 2) as i32 + i32::from(left);
+    let y = usable.y() + (usable.height().saturating_sub(new_h + border_h) / 2) as i32 + i32::from(top);
+    window.set_position(
+        sdl2::video::WindowPos::Positioned(x),
+        sdl2::video::WindowPos::Positioned(y),
+    );
+    log!(
+        "[MOLE-RES] 窗口 {}x{} 放不进屏幕可用区域 {}x{}(边框 上{} 左{} 下{} 右{}),缩到 {}x{} 并居中",
+        w, h, usable.width(), usable.height(), top, left, bottom, right, new_w, new_h
+    );
 }
 
 /// [MoleWorld 智能分辨率] 是否有【定制】guest 逻辑屏(显式 --logical-size,或 --fill-screen 已自动算出)。
 /// [Window::viewport] 据此:定制时走【等比缩放】(不变形,且 guest 比例≈屏比例故无黑边);默认
 /// (无定制)保持窗口模式自由拉伸铺满(零回归)。
 fn custom_guest_size_active() -> bool {
-    guest_portrait_override().is_some() || AUTO_PORTRAIT.get().is_some()
+    guest_portrait_override().is_some() || auto_portrait().is_some()
 }
 
 /// [MoleWorld 宽屏] 当前 guest 逻辑屏是否比 4:3 更宽(landscape 宽 > 1024)。
@@ -164,7 +311,7 @@ fn custom_guest_size_active() -> bool {
 /// = 4:3 → false → 不重定向,零回归。
 pub fn is_widescreen() -> bool {
     let (_w, h) = guest_portrait_override()
-        .or_else(|| AUTO_PORTRAIT.get().copied())
+        .or_else(auto_portrait)
         .unwrap_or((0, 0));
     h > 1024
 }
@@ -228,17 +375,85 @@ fn rotate_fullscreen_size(orientation: DeviceOrientation, screen_size: (u32, u32
 /// Tell SDL2 what orientation we want. Only useful on Android.
 fn set_sdl2_orientation(orientation: DeviceOrientation) {
     // Despite the name, this hint works on Android too.
-    sdl2::hint::set(
-        "SDL_IOS_ORIENTATIONS",
-        match orientation {
-            DeviceOrientation::Portrait => "Portrait",
-            // The inversion is deliberate. These probably correspond to
-            // iPhone OS content orientations?
-            DeviceOrientation::PortraitUpsideDown => "PortraitUpsideDown",
-            DeviceOrientation::LandscapeLeft => "LandscapeRight",
-            DeviceOrientation::LandscapeRight => "LandscapeLeft",
-        },
-    );
+    let hint = match orientation {
+        DeviceOrientation::Portrait => "Portrait",
+        // The inversion is deliberate. These probably correspond to
+        // iPhone OS content orientations?
+        DeviceOrientation::PortraitUpsideDown => "PortraitUpsideDown",
+        DeviceOrientation::LandscapeLeft => "LandscapeRight",
+        DeviceOrientation::LandscapeRight => "LandscapeLeft",
+    };
+    // [2026-10-06 第九轮 R9-B7] 安卓横屏时两个横屏方向都放开,与原版 iPad 一致:Info.plist
+    // UISupportedInterfaceOrientations~ipad = [LandscapeRight, LandscapeLeft],-[RootViewController
+    // shouldAutorotateToInterfaceOrientation:]@0x142a4 对方向 3、4 都返回 YES(0x142dc..0x142e4)。以前只给一个方向,
+    // 手机倒过来横拿画面不跟着翻。SDLActivity 见到两个横屏会选 SENSOR_LANDSCAPE(无视系统方向锁),
+    // MainActivity.setOrientationBis 改成 USER_LANDSCAPE(遵守方向锁,与 iPad 一致)。AndroidManifest 的 configChanges
+    // 含 orientation|screenSize,180° 翻转不重建 Activity、画布尺寸不变,渲染与触摸换算不受影响。
+    // 重力感应照原版按机身坐标、不跟画面翻转,见 android_accel_to_ipad_body。iOS 本来就两个横屏都支持,不走这里。
+    #[cfg(target_os = "android")]
+    let hint = match orientation {
+        DeviceOrientation::LandscapeLeft | DeviceOrientation::LandscapeRight => {
+            "LandscapeLeft LandscapeRight"
+        }
+        _ => hint,
+    };
+    sdl2::hint::set("SDL_IOS_ORIENTATIONS", hint);
+}
+
+/// [2026-11-07 第十九轮 R19-G-01] 同一组手指的连续移动按 UIKit 语义合并成一条,坐标取最新。
+/// 真机 UIKit 每次主运行循环最多给一次 touchesMoved(同一 UITouch 的多次采样合并,previousLocationInView 是上次
+/// 交给 app 的位置),原版 iPad 触摸采样又与 60Hz 刷新同频。touchHLE 以前把两帧之间攒下的每个采样逐条派发:
+/// 高刷安卓(90~144Hz)、ProMotion iPhone、桌面鼠标(120Hz 轮询),以及游戏掉帧时,一帧要派发好几次移动。
+/// 游戏的滚动列表 -[CCScrollView ccTouchMoved:withEvent:]@0x8fc04 把【最后一次事件】的位移记进 scrollDistance_
+/// (0x8ffe4–0x9000a),松手后 deaccelerateScrolling:@0x8f320 每帧按它滑行再乘 0.95,于是惯性只剩整帧位移的几分之一
+/// (仓库、岛上商品、建造商店、选关等所有列表「甩不动、只能一格格拖」;桌面同距离 3 次事件滑 1382 点、24 次只滑 262 点);
+/// 拖地图、拖摆放物件时每个采样都完整走一遍 GameManager/ObjSelector/Porter,事件越多帧越卡。
+/// 只在刚入队的一条与它前一条都是 TouchesMove、手指集合完全相同时合并;Down/Up/Cancel、手指集合变化处不跨越。
+/// 越过起拖阈值时补发的中间点(touch_slop_move)入队那一轮不调这里,补发点保留为单独一条。
+fn coalesce_queued_touch_move(queue: &mut VecDeque<Event>) {
+    let n = queue.len();
+    if n < 2 {
+        return;
+    }
+    let same_fingers = match (&queue[n - 2], &queue[n - 1]) {
+        (Event::TouchesMove(prev), Event::TouchesMove(last)) => {
+            prev.len() == last.len() && prev.keys().all(|k| last.contains_key(k))
+        }
+        _ => false,
+    };
+    if same_fingers {
+        let last = queue.pop_back().unwrap();
+        *queue.back_mut().unwrap() = last;
+    }
+}
+
+/// [2026-10-06 第九轮 R9-B2] 安卓加速度 → 原版 iPad 的 UIAcceleration 机身坐标(x 沿竖屏短边、y 沿竖屏长边)。
+/// SDL 传感器(SDL_androidsensor.c:168-178)原样交出 ASensorEvent.data,轴以【设备自然方向】为准,不按屏幕旋转。
+/// 自然竖屏的手机:原始轴就是竖屏机身坐标,与 iPad 一致,原样用(现状)。自然横屏的平板(多数三星 Tab、联想平板):
+/// 原始 x 沿长边,差 90°。换算口径:平板在游戏的主横屏方向(REVERSE_LANDSCAPE,旋转码 180)时,要和手机在同一方向
+/// (旋转码 270)给出同样的值。按 SDLSurface.onSensorChanged 的屏幕坐标规则 M(r)(90°:(-y,x),180°:(-x,-y),
+/// 270°:(y,-x)),guest = M(270)⁻¹·M(180)·raw = (raw_y, -raw_x)。用户拍板「照原版」:固定按机身换算,手机/平板翻转 180°
+/// 后倾斜方向跟原版 iPad、我们的 iOS 版一样反过来,不跟画面走。
+/// `rotation`:当前显示旋转码(0/90/180/270,来自 SDL_GetDisplayOrientation;安卓上它把旋转 0 一律叫 PORTRAIT,
+/// 只当旋转码用)。窗口永远是横屏,所以旋转码 0/180 = 设备自然方向是横屏;None(拿不到)按原样。
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn android_accel_to_ipad_body(x: f32, y: f32, rotation: Option<u32>) -> (f32, f32) {
+    match rotation {
+        Some(0) | Some(180) => (y, -x),
+        _ => (x, y),
+    }
+}
+
+#[cfg(target_os = "android")]
+fn android_display_rotation() -> Option<u32> {
+    use sdl2_sys::SDL_DisplayOrientation as O;
+    match unsafe { sdl2_sys::SDL_GetDisplayOrientation(0) } {
+        O::SDL_ORIENTATION_PORTRAIT => Some(0),
+        O::SDL_ORIENTATION_LANDSCAPE => Some(90),
+        O::SDL_ORIENTATION_PORTRAIT_FLIPPED => Some(180),
+        O::SDL_ORIENTATION_LANDSCAPE_FLIPPED => Some(270),
+        _ => None,
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -339,12 +554,274 @@ fn mouse_drag_slop() -> f32 {
     })
 }
 
-/// [2026-09-24 第四轮 K15 I1-8] 鼠标左键一次按下的起拖状态(只用于 FingerId::Mouse)。
+/// [2026-10-06 第九轮 R9-B3] 同类手指事件合并成一次多指事件的时间窗口(毫秒)。见 poll_for_events 的 Finger* 臂。
+const MULTI_TOUCH_MERGE_MS: u32 = 4;
+
+/// [2026-10-05 第九轮 R9-B8] 触屏手指的一次性起拖阈值(guest 点),默认与鼠标相同 8 点。
+/// 根因同上(-[ObjSelector touchMove:]@0x4b270 无阈值置 isMoved,touchEnd: 0x4b2c8 见到就不处理点击)。
+/// 第四轮只给鼠标加了阈值,触屏手指保持零容差;但安卓触屏按下到抬起之间几乎必然有几像素抖动,
+/// 4:3 下 1 个 guest 点只有约 1.4 物理像素(1080 高的屏),坐标取整到点后照样发出 TouchesMove,
+/// 于是村里点建筑/作物/摩尔大多被吞掉(HUD 的 CCMenu 按钮不受影响)——玩家反馈的「点不动」。
+/// 桌面注入「按下→移动 1 点→抬起」点房子实测面板不弹,原地点击才弹。
+/// 只对单指生效:同时按下两根及以上手指时全部立即放行(捏合缩放照原样逐帧下发)。
+/// 环境变量 MOLE_TOUCH_DRAG_SLOP 可改阈值(点),0 = 关闭(恢复为任何移动都下发)。
+const TOUCH_DRAG_SLOP_DEFAULT: f32 = 8.0;
+/// [2026-10-10 触摸 P0] 按屏幕物理尺寸算出的默认阈值(guest 点,f32 位模式;0 = 还没算,用 TOUCH_DRAG_SLOP_DEFAULT)。
+/// 8 个 guest 点在平板上约 1.7mm,但长屏手机短边只有约 70mm 却同样是 768 点,8 点只有约 0.7mm,不到安卓系统自己的触摸容差
+/// (ViewConfiguration 8dp ≈ 1.3mm)的一半:手指稍抖仍被当成拖动,点建筑/作物/摩尔/好友地图头像吞掉。
+/// 改为按物理距离 TOUCH_DRAG_SLOP_MM 换算成 guest 点,且不小于 8 点(平板、桌面触屏不变),不大于 24 点。见 init_touch_drag_slop。
+static TOUCH_DRAG_SLOP_AUTO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const TOUCH_DRAG_SLOP_MM: f32 = 1.3;
+fn touch_drag_slop() -> f32 {
+    static V: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    let env_value = *V.get_or_init(|| {
+        std::env::var("MOLE_TOUCH_DRAG_SLOP")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+    });
+    if let Some(v) = env_value {
+        return v;
+    }
+    let auto = f32::from_bits(TOUCH_DRAG_SLOP_AUTO.load(std::sync::atomic::Ordering::Relaxed));
+    if auto > 0.0 {
+        auto
+    } else {
+        TOUCH_DRAG_SLOP_DEFAULT
+    }
+}
+
+/// [2026-10-10 触摸 P0] 建窗后按显示器 DPI 与画布像素算一次触屏起拖阈值:1.3mm → 物理像素(DPI/25.4)→ guest 点
+/// (guest 短边点数 / 画布短边像素)。取不到 DPI 或数值离谱就保持 8 点。
+/// 只在安卓/iOS 上算:那里画布(drawable)就是物理像素(iOS 开了 allow_highdpi),SDL 的 DPI 也是物理像素密度。
+/// 桌面窗口没开高分屏,画布是逻辑点而 DPI 是物理像素(Mac 视网膜屏 255 会算出 13 点、实际只合 6.5 点),桌面触屏又少,保持 8 点。
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(unused_variables))]
+fn init_touch_drag_slop(video_ctx: &sdl2::VideoSubsystem, window: &sdl2::video::Window, guest_short: u32) {
+    if !cfg!(any(target_os = "android", target_os = "ios")) {
+        return;
+    }
+    let Ok(display) = window.display_index() else {
+        return;
+    };
+    let Ok((ddpi, hdpi, vdpi)) = video_ctx.display_dpi(display) else {
+        return;
+    };
+    let dpi = if hdpi > 0.0 && vdpi > 0.0 { (hdpi + vdpi) * 0.5 } else { ddpi };
+    let (dw, dh) = window.drawable_size();
+    // 软件渲染的手机模拟器可以由系统完成最后一步放大。DPI 对应屏幕像素，
+    // 起拖距离仍按 UIKit 窗口的原生像素算，不能随绘制倍率改变。
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    let (dw, dh) = {
+        let (mut w, mut h) = (0, 0);
+        unsafe { sdl2_sys::SDL_GetWindowSizeInPixels(window.raw(), &mut w, &mut h) };
+        if w > 0 && h > 0 {
+            (w as u32, h as u32)
+        } else {
+            (dw, dh)
+        }
+    };
+    let draw_short = dw.min(dh) as f32;
+    if !(50.0..=1000.0).contains(&dpi) || draw_short < 100.0 || guest_short == 0 {
+        log!("[触屏起拖] DPI {:.0} / 画布 {}x{} 不可用,阈值保持 {} 点", dpi, dw, dh, TOUCH_DRAG_SLOP_DEFAULT);
+        return;
+    }
+    let px = TOUCH_DRAG_SLOP_MM * dpi / 25.4;
+    let slop = (px * guest_short as f32 / draw_short).clamp(TOUCH_DRAG_SLOP_DEFAULT, 24.0);
+    let previous = TOUCH_DRAG_SLOP_AUTO.swap(slop.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    if previous == slop.to_bits() {
+        return;
+    }
+    log!(
+        "[触屏起拖] DPI {:.0},画布 {}x{},guest 短边 {} 点 → 阈值 {:.1} 点(约 {}mm)",
+        dpi, dw, dh, guest_short, slop, TOUCH_DRAG_SLOP_MM
+    );
+}
+
+/// [2026-10-10 触摸 P0] iOS 系统取消的触摸打负压力标记,与安卓 SDLSurface.java 的 ACTION_CANCEL 同一约定(见那里的注释)。
+/// SDL 自带的 SDL_uikitview(rust-sdl2 捆绑的 C/ObjC 源码,不在 vendor/SDL 里)`touchesCancelled:withEvent:` 直接调
+/// `touchesEnded:withEvent:`,来电、下拉通知/控制中心、主屏手势、系统手势识别器接管时,按着的手指被当成普通抬起交给游戏 → 误点。
+/// 这里在运行时把 touchesCancelled 换成:置标记 → 调原 touchesEnded → 清标记;`pressureForTouch:` 在标记期间返回 -1,
+/// SDL_SendTouch 原样带进 FINGERUP,事件循环见到负压力的抬起就改发 TouchesCancel。正常抬起的压力(touch.force 或 1.0)恒非负。
+#[cfg(target_os = "ios")]
+mod ios_touch_cancel {
+    use std::ffi::{c_char, c_void};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+
+    type Id = *mut c_void;
+    type Sel = *mut c_void; // 与 iOS 线另一处 sel_registerName 声明保持同一签名(否则 clashing_extern_declarations 告警)
+
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> Sel;
+        fn class_getInstanceMethod(cls: *mut c_void, sel: Sel) -> *mut c_void;
+        fn method_getImplementation(m: *mut c_void) -> *const c_void;
+        fn method_setImplementation(m: *mut c_void, imp: *const c_void) -> *const c_void;
+    }
+
+    static CANCELLING: AtomicBool = AtomicBool::new(false);
+    static ENDED_IMP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static ENDED_SEL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static PRESSURE_IMP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+    extern "C" fn touches_cancelled(this: Id, _cmd: Sel, touches: Id, event: Id) {
+        let ended: extern "C" fn(Id, Sel, Id, Id) =
+            unsafe { std::mem::transmute(ENDED_IMP.load(Ordering::Relaxed)) };
+        CANCELLING.store(true, Ordering::Relaxed);
+        ended(this, ENDED_SEL.load(Ordering::Relaxed), touches, event);
+        CANCELLING.store(false, Ordering::Relaxed);
+    }
+
+    extern "C" fn pressure_for_touch(this: Id, cmd: Sel, touch: Id) -> f32 {
+        if CANCELLING.load(Ordering::Relaxed) {
+            return -1.0;
+        }
+        let orig: extern "C" fn(Id, Sel, Id) -> f32 =
+            unsafe { std::mem::transmute(PRESSURE_IMP.load(Ordering::Relaxed)) };
+        orig(this, cmd, touch)
+    }
+
+    pub fn install() {
+        unsafe {
+            let cls = objc_getClass(c"SDL_uikitview".as_ptr());
+            if cls.is_null() {
+                log!("[触摸] 找不到 SDL_uikitview,iOS 系统取消仍按抬起处理");
+                return;
+            }
+            let sel_ended = sel_registerName(c"touchesEnded:withEvent:".as_ptr());
+            let sel_cancelled = sel_registerName(c"touchesCancelled:withEvent:".as_ptr());
+            let sel_pressure = sel_registerName(c"pressureForTouch:".as_ptr());
+            let m_ended = class_getInstanceMethod(cls, sel_ended);
+            let m_cancelled = class_getInstanceMethod(cls, sel_cancelled);
+            let m_pressure = class_getInstanceMethod(cls, sel_pressure);
+            if m_ended.is_null() || m_cancelled.is_null() || m_pressure.is_null() {
+                log!("[触摸] SDL_uikitview 缺少触摸方法,iOS 系统取消仍按抬起处理");
+                return;
+            }
+            ENDED_IMP.store(method_getImplementation(m_ended) as *mut c_void, Ordering::Relaxed);
+            ENDED_SEL.store(sel_ended, Ordering::Relaxed);
+            PRESSURE_IMP.store(method_getImplementation(m_pressure) as *mut c_void, Ordering::Relaxed);
+            method_setImplementation(m_pressure, pressure_for_touch as *const c_void);
+            method_setImplementation(m_cancelled, touches_cancelled as *const c_void);
+            log!("[触摸] 已接管 SDL_uikitview touchesCancelled:系统取消的触摸按取消交给游戏");
+        }
+    }
+}
+
+/// [2026-10-05 第九轮 R9-B8] 触屏手指按下:记下每根手指的按下点。同一手指号重复按下(漏了抬起)直接覆盖。
+/// [2026-10-11 触摸 P0] 以前按着的手指超过一根时全部标为已起拖,多指时不再抑制任何移动。安卓一根手指搭在屏幕上不动
+/// (握持时拇指常压着边缘)时,它的细小抖动于是都下发了:与另一根手指的拖动凑成两指移动,GameManager 见 count==2
+/// 改做 zoom:touch2:,拖地图变成缩放,摆放中的建筑也拖不动;另一根手指点建筑时第一根的抖动又置了 ObjSelector.isMoved,
+/// 点击被吞。改为每根手指各自保留阈值(与真机每个触点各自的起始迟滞一致):搭着不动的手指不越过阈值就一直不报移动;
+/// 捏合时两指各自挪过阈值后照常成对下发。
+fn touch_slop_down(state: &mut HashMap<i64, MouseDragState>, map: &HashMap<FingerId, Coords>) {
+    for (finger, &coords) in map {
+        if let FingerId::Touch(id) = *finger {
+            state.insert(
+                id,
+                MouseDragState {
+                    down: coords,
+                    broke: false,
+                    last: None,
+                    down_at: Instant::now(),
+                },
+            );
+        }
+    }
+}
+
+/// [2026-10-05 第九轮 R9-B8] 触屏手指移动:还没越过阈值、离按下点不足阈值的手指从本次事件里去掉
+/// (不更新按下点);越过时把本帧真实坐标作为第一个移动下发(ui_touch 的上一位置仍是按下点,位移不丢)。
+/// 返回 false = 本次事件里的手指全被抑制,不入队。没有记录的手指(例如挂起前按下)原样下发。
+/// [2026-10-10 触摸 P0] 越过阈值时,若之前有被压住的中间点,先把最后一个放进 prefix(调用方在本次移动之前单独下发)。
+/// 只按单个采样点判定的游戏代码靠它:切水果 -[TouchTrailLayer ccTouchMoved:withEvent:objectList:]@0x143f86 →
+/// checkLists:touchPos:@0x144124 → -[Fruit checkAreaTouched:]@0x148b3c 只看当前这一个点,从果子上起刀的短促快切,
+/// 落在果子里的采样都在阈值内被压住,越过阈值的那个已经出了果子,这一刀就不算;手机上阈值按物理距离放大后更明显。
+fn touch_slop_move(
+    state: &mut HashMap<i64, MouseDragState>,
+    map: &mut HashMap<FingerId, Coords>,
+    prefix: &mut HashMap<FingerId, Coords>,
+) -> bool {
+    let slop = touch_drag_slop();
+    map.retain(|finger, coords| {
+        let FingerId::Touch(id) = *finger else {
+            return true;
+        };
+        let Some(drag) = state.get_mut(&id) else {
+            return true;
+        };
+        if drag.broke {
+            return true;
+        }
+        let (dx, dy) = (coords.0 - drag.down.0, coords.1 - drag.down.1);
+        if (dx * dx + dy * dy).sqrt() < slop {
+            if *coords != drag.down {
+                drag.last = Some(*coords);
+            }
+            return false;
+        }
+        drag.broke = true;
+        if let Some(last) = drag.last.take() {
+            prefix.insert(*finger, last);
+        }
+        log_dbg!(
+            "[触屏起拖] 手指 {} 越过 {}pt 阈值,开始下发移动:按下点 {:?} → {:?}",
+            id,
+            slop,
+            drag.down,
+            coords
+        );
+        true
+    });
+    !map.is_empty()
+}
+
+/// [2026-10-05 第九轮 R9-B8] 触屏手指抬起:没越过阈值(游戏一个移动也没收到)的手指按【按下点】上报,
+/// 游戏看到的是原地点击,与鼠标 K15 的处理一致;越过的按真实坐标。
+/// 注意 SDL_SendTouch 生成 FINGERUP 时不用抬起时传入的坐标,而是沿用该手指最后一次移动的坐标(SDL_touch.c
+/// 「I don't trust the coordinates passed on fingerUp」),所以真机上不存在「位移只体现在抬起事件里」的情况。
+/// [2026-12-13 第十九轮补查 R19B-PLAT-1] 搭着的手指:按住超过 [REST_HOLD]、一直没越过阈值、期间有过被压住的位移,且抬起时
+/// 屏幕上没有别的手指——抬起前先把最后一个被压住的点作为一次移动补发(prefix,调用方插在抬起之前),抬起按该点上报。
+/// 原版 iPad 上搭着的手指必然产生亚点级 touchesMoved,列表(-[CCScrollView ccTouchMoved:]@0x8fc04 置 touchMoved_)和
+/// ObjSelector 都已判成「移动过」,抬起不点中;我们把抖动一直压着,手机横握时搭在右侧抽屉上的拇指一松,拇指下那一格就被
+/// 当成点了一下(仓库取出物品、岛上进货直接下单)。短促的点按(不到 REST_HOLD)仍按按下点上报,轻点容差不变;
+/// 还有别的手指按着时不补(单指移动会进摆放器/地图,见 10-11 触摸 P0),保持现状。与系统取消前补发(a67f2ec)同一做法。
+const REST_HOLD: Duration = Duration::from_millis(500);
+fn touch_slop_up(
+    state: &mut HashMap<i64, MouseDragState>,
+    map: &mut HashMap<FingerId, Coords>,
+    prefix: &mut HashMap<FingerId, Coords>,
+) {
+    for (finger, coords) in map.iter_mut() {
+        if let FingerId::Touch(id) = *finger {
+            if let Some(drag) = state.remove(&id) {
+                if !drag.broke {
+                    *coords = drag.down;
+                    if let Some(last) = drag.last {
+                        if state.is_empty() && drag.down_at.elapsed() >= REST_HOLD {
+                            prefix.insert(*finger, last);
+                            *coords = last;
+                            log_dbg!("[触屏起拖] 手指 {} 搭了 {:?} 后抬起:先补发被压住的位移 {:?}", id, drag.down_at.elapsed(), last);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// [2026-09-24 第四轮 K15 I1-8] 鼠标左键一次按下的起拖状态(只用于 FingerId::Mouse;
+/// 第九轮 R9-B8 起也用于触屏手指,见 touch_slop_down)。
 struct MouseDragState {
     /// 按下点(transform_input_coords 之后的 guest 整数点,与发给游戏的 TouchesDown 坐标相同)。
     down: Coords,
     /// 本次按下内是否已越过起拖阈值;越过之后的移动全部原样下发,不再抑制。
     broke: bool,
+    /// [2026-10-10 触摸 P0] 最后一个被阈值压住、且与按下点不同的坐标(越过阈值时先补发它,见 touch_slop_move;
+    /// [2026-11-07] 鼠标左键拖动同样补发,见 E::MouseMotion 分支)。
+    last: Option<Coords>,
+    /// [2026-12-13 第十九轮补查 R19B-PLAT-1] 按下的时刻(见 touch_slop_up 的「搭着的手指」)。
+    down_at: Instant,
 }
 
 struct DpadState {
@@ -398,6 +875,10 @@ pub enum Event {
     /// 虚拟手指会走 ccTouchEnded → activate,被当成一次点击;取消只走 ccTouchCancelled(不 activate)。
     /// 不认取消的 cocos2d 代理由 ui_touch 的 handle_touches_cancelled 收尾([复核修 2026-09-15] R1-3 返修)。
     TouchesCancel(HashMap<FingerId, Coords>),
+    /// [2026-11-07 第十九轮] 一个鼠标滚轮/触控板滚动事件:光标处的 guest 坐标(与触摸坐标同一坐标系)和滚动格数
+    /// (正数 = 往上/往前看,SDL 已按系统「自然滚动」设置换算成内容方向)。frameworks/uikit.rs 交给
+    /// ui_touch::wheel_scroll_list:光标下有可见、可拖动的列表就滚动它,否则忽略(地图缩放仍由虚拟捏合负责)。
+    WheelScroll(Coords, f32),
     /// User pressed F12, requesting that execution be paused and the debugger
     /// take over.
     EnterDebugger,
@@ -410,6 +891,9 @@ pub enum Event {
     /// [扫描修 2026-09-15] F12-3:桌面窗口从最小化/隐藏还原(SDL Restored/Shown/Maximized)。只在此前
     /// 发过 WindowMinimized 时发一次;由 frameworks/uikit.rs 转成 applicationDidBecomeActive: 与对应通知。
     WindowRestored,
+    /// [2026-10-06 第十轮 R10-A3] 系统低内存警告(SDL_APP_LOWMEMORY:iOS applicationDidReceiveMemoryWarning、
+    /// Android onLowMemory)。由 frameworks/uikit.rs 转成 applicationDidReceiveMemoryWarning: 与对应通知。
+    AppLowMemory,
 }
 
 /// [补完 2026-09-15] 切后台挂起的结束条件,见 [Window::suspend_until_foreground]。
@@ -575,6 +1059,16 @@ pub fn mole_text_input_active() -> bool {
     MOLE_TEXT_INPUT_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// [2026-12-24 第二十轮] 电脑上 SDL 一启动就开着文本输入(SDL_video.c:555),Windows 的中文输入法、Linux 的 fcitx/ibus 处在中文
+/// 状态时会先把字母键收走,按 T 打不开修改器。没在打字时关掉,点输入框时 start_text_input 会再打开。
+/// Windows 只有在窗口已经拿到焦点时才关得掉输入法,所以建窗后调一次,每次拿到焦点再调一次。
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn stop_idle_text_input() {
+    if !MOLE_TEXT_INPUT_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        unsafe { sdl2_sys::SDL_StopTextInput() };
+    }
+}
+
 pub struct Window {
     _sdl_ctx: sdl2::Sdl,
     video_ctx: sdl2::VideoSubsystem,
@@ -616,8 +1110,11 @@ pub struct Window {
     controllers: Vec<sdl2::controller::GameController>,
     dpad_state: DpadState,
     stick_active: bool,
-    _sensor_ctx: sdl2::SensorSubsystem,
+    sensor_ctx: sdl2::SensorSubsystem,
+    /// 只在游戏要读加速度的时候打开,见 [Window::set_accelerometer_enabled]。
     accelerometer: Option<sdl2::sensor::Sensor>,
+    gyroscope: Option<sdl2::sensor::Sensor>,
+    tilt: motion::Tilt,
     virtual_cursor_last: Option<(f32, f32, bool, bool)>,
     virtual_cursor_last_unsticky: Option<(f32, f32, Instant)>,
     virtual_accelerometer_last: Option<(f32, f32, bool)>,
@@ -628,6 +1125,8 @@ pub struct Window {
     /// [2026-09-24 第四轮 K15 I1-8] 鼠标左键本次按下的起拖状态;None = 没有在跟踪的按下
     /// (此时左键移动按原样下发)。见 [MouseDragState]、mouse_drag_slop。
     mouse_drag: Option<MouseDragState>,
+    /// [2026-10-05 第九轮 R9-B8] 触屏各手指(SDL 手指号)本次按下的起拖状态。见 touch_drag_slop。
+    touch_drag: HashMap<i64, MouseDragState>,
     /// [扫描修 2026-09-15] F12-3:上一次发出的窗口最小化状态,用来给 WindowMinimized/WindowRestored 去重。
     window_minimized: bool,
     /// Whether or not we are on the "main" environment stack (rather than
@@ -638,6 +1137,77 @@ pub struct Window {
 }
 
 impl Window {
+    /// [2026-10-28] 用系统原生弹窗(SDL_ShowMessageBox:iOS UIAlertController、Mac NSAlert、安卓 AlertDialog、
+    /// Windows 系统对话框)显示游戏的 UIAlertView,阻塞到玩家点掉为止。返回被点按钮在 `buttons` 里的下标;
+    /// 系统级关闭(Esc、安卓返回键等)有取消键时算点了取消键,没有取消键就重新弹出(原版框只能点按钮关,
+    /// 而 Porter 等框的索引 0 是 exit(0),不能替玩家选)。弹窗显示失败返回 None,由调用方退回自绘覆盖层。
+    /// 必须在宿主栈上调用(Environment::on_parent_stack_in_coroutine)。
+    pub fn show_native_alert(
+        &self,
+        title: &str,
+        message: &str,
+        buttons: &[String],
+        cancel: Option<usize>,
+    ) -> Option<usize> {
+        use sdl2::messagebox;
+        assert!(self.on_main_stack);
+        if buttons.is_empty() {
+            return None;
+        }
+        // 回车默认键:第一个非取消键(只有一个键时就是它)。
+        let default_index = (0..buttons.len()).find(|&i| Some(i) != cancel).unwrap_or(0);
+        let data: Vec<messagebox::ButtonData> = buttons
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                let mut flags = messagebox::MessageBoxButtonFlag::NOTHING;
+                if Some(i) == cancel {
+                    flags |= messagebox::MessageBoxButtonFlag::ESCAPEKEY_DEFAULT;
+                }
+                if i == default_index && Some(i) != cancel {
+                    flags |= messagebox::MessageBoxButtonFlag::RETURNKEY_DEFAULT;
+                }
+                messagebox::ButtonData {
+                    flags,
+                    button_id: i as i32,
+                    text: text.as_str(),
+                }
+            })
+            .collect();
+        // 文本里不能有 NUL(CString),换成空格。
+        let title = title.replace('\0', " ");
+        let message = message.replace('\0', " ");
+        loop {
+            match messagebox::show_message_box(
+                messagebox::MessageBoxFlag::INFORMATION,
+                &data,
+                &title,
+                &message,
+                Some(&self.window),
+                None,
+            ) {
+                Ok(messagebox::ClickedButton::CustomButton(b)) => return Some(b.button_id as usize),
+                Ok(messagebox::ClickedButton::CloseButton) => {
+                    // 界面正在被系统销毁(SDLActivity.onDestroy 叫醒了弹框):不替玩家按取消,也不重新弹,交回去走正常的退出存档。
+                    #[cfg(target_os = "android")]
+                    if unsafe { sdl2_sys::SDL_HasEvent(sdl2_sys::SDL_EventType::SDL_QUIT as u32) }
+                        == sdl2_sys::SDL_bool::SDL_TRUE
+                    {
+                        return None;
+                    }
+                    if cancel.is_some() {
+                        return cancel;
+                    }
+                    log!("[弹框] 系统弹窗被关闭但没有取消键,重新弹出");
+                }
+                Err(e) => {
+                    log!("[弹框] 系统原生弹窗显示失败:{:?}", e);
+                    return None;
+                }
+            }
+        }
+    }
+
     /// Returns [true] if touchHLE is running on a device where we should always
     /// display fullscreen, but SDL2 will let us control the orientation, i.e.
     /// Android devices.
@@ -671,9 +1241,9 @@ impl Window {
             attr.set_context_profile(sdl2::video::GLProfile::GLES);
 
             // Disable blocking of event loop when app is paused.
-            // [补完 2026-09-15] 保持非阻塞:切后台时由 Window::suspend_until_foreground 自己循环 poll 等回前台
-            // (这样能先让游戏跑完失活回调,挂起期间也收得到 SDL_QUIT / SDL_APP_TERMINATING);EGL 上下文的
-            // 备份/恢复仍由 SDL 在 pump 里完成。
+            // [2026-12-24 第二十轮] 这条提示在上面 sdl_ctx.video() 之后才设,而 SDL 在建视频设备时(SDL_androidvideo.c 的
+            // Android_CreateDevice)就读走了,所以实际跑的是默认的「会阻塞的」事件泵:切后台后 pump 停在 SDL 里,回前台才返回。
+            // 切后台、锁屏、退出的流程都是在这种泵下跑通的,别把这行挪到前面去;Window::suspend_until_foreground 两种泵都能用。
             sdl2::hint::set("SDL_ANDROID_BLOCK_ON_PAUSE", "0");
         }
 
@@ -686,11 +1256,14 @@ impl Window {
         // FingerId::Mouse。实际受益的是安卓(SDLSurface.java:220/236 鼠标走 onNativeMouse → SDL_SendMouseButton);桌面默认本就是 0,
         // macOS 触控板的 SDL_MOUSE_TOUCHID 触点本来就被丢弃,行为不变。这条提示在视频子系统初始化之后设置,SDL 的提示回调会立即生效,
         // 与上一行同理。
-        // iOS:make-ios-ipa.sh 生成的 Info.plist 没有 UIApplicationSupportsIndirectInputEvents,按 SDL_uikitevents.m:357-383 与
-        // README-ios.md,系统把外接鼠标当普通触摸送达,走不到 SDL_SendMouseButton,本提示在 iOS 上目前不起作用。将来若给 iOS 加这个键,
-        // 要先修 MouseButtonDown/MouseMotion 在高分屏下的点→像素换算(iOS 开了 allow_highdpi,viewport() 按 drawable 像素算,而鼠标
-        // 事件的 x/y 是点坐标,transform_input_coords 会把点当像素),否则鼠标点击位置会错位——那时已没有合成触点这条坐标正确的路兜底。
+        // iOS:[2026-12-24] Info.plist 里把 UIApplicationSupportsIndirectInputEvents 明确写成 false,系统才把鼠标、触控板当普通触摸送达。
+        // 用 iOS 17 以后的 SDK 编译时,不写这个键等于 true:点击改走 SDL_SendMouseButton,位置按点算(我们按像素换算,iPad 上落在一半处),
+        // 在 Mac 上直接跑 iPad 版时还会收不到抬起(上游 SDL #11131)。
         sdl2::hint::set("SDL_MOUSE_TOUCH_EVENTS", "0");
+        // [2026-12-24 第二十轮] Windows:SDL 默认把系统输入法的候选框藏起来、等程序自己画,我们没画,改昵称、搜好友打中文时
+        // 只能盲打。这个提示只有 Windows 认,窗口第一次拿到焦点时读一次,所以在建窗之前设。
+        #[cfg(windows)]
+        sdl2::hint::set("SDL_IME_SHOW_UI", "1");
 
         // SDL2 disables the screen saver by default, but iPhone OS enables
         // the idle timer that triggers sleep by default, so we turn it back on
@@ -717,21 +1290,25 @@ impl Window {
         // 仅当未显式指定 guest 逻辑屏(--logical-size)时生效(显式优先)。结果存
         // AUTO_PORTRAIT,供 portrait_size(ui_screen bounds + 窗口尺寸都走它)读取。默认(不请求)零回归。
         if fill_screen_requested() && guest_portrait_override().is_none() {
-            if let Ok(db) = video_ctx.display_bounds(0) {
-                let (dw, dh) = db.size();
-                let (long, short) = if dw >= dh { (dw, dh) } else { (dh, dw) };
-                if short > 0 {
-                    let base_short = match device_family {
-                        DeviceFamily::iPad => 768u32,
-                        DeviceFamily::iPhone => 320u32,
-                    };
-                    let (pw, ph) = compute_fill_portrait(base_short, long, short);
-                    let _ = AUTO_PORTRAIT.set((pw, ph));
-                    log!(
-                        "[MOLE-RES] 自动铺屏适配:屏 {}x{} → guest 逻辑屏 portrait={}x{}(landscape={}x{}, 比例上限={:.3})",
-                        dw, dh, pw, ph, ph, pw, fill_max_aspect()
-                    );
-                }
+            // [2026-10-24 iPhone Duo] iOS 优先按当前 window scene 的尺寸算(SDL 补丁 MoleWorld_UIKit_GetActiveSceneSize):
+            // display_bounds(0) 是 UIScreen.mainScreen,iPhone Duo 展开时它可能仍是外屏(1.455),按它算的逻辑比例画到内屏(1.42)
+            // 上下会多出两条边。其它平台与取不到场景时照旧用主显示器。
+            #[cfg(target_os = "ios")]
+            let scene_size: Option<(u32, u32)> = ios_scene_size();
+            #[cfg(target_os = "ios")]
+            log!(
+                "[MOLE-RES] iOS 取屏:当前场景 {:?},主显示器 {:?}(铺屏比例优先按场景算)",
+                scene_size,
+                video_ctx.display_bounds(0).ok().map(|db| db.size())
+            );
+            #[cfg(not(target_os = "ios"))]
+            let scene_size: Option<(u32, u32)> = None;
+            if let Some((dw, dh)) = scene_size
+                .or_else(test_canvas)
+                .or_else(|| video_ctx.display_bounds(0).ok().map(|db| db.size()))
+            {
+                let dh = if is_narrow_window(&video_ctx, dw, dh) { dw * 3 / 4 } else { dh };
+                set_auto_portrait(device_family, dw, dh, "屏");
             }
         }
 
@@ -745,7 +1322,9 @@ impl Window {
             // viewport()/触摸映射全基于 drawable_size 自动跟随。仅 iOS/Android 全屏路径,Mac 走 else 窗口
             // 路径不受影响(铁律:iOS 渲染改动不污染 Mac)。env 门控,默认不开,真机 opt-in 实测。
             let mut wb = video_ctx.window(title, width, height);
-            wb.fullscreen().opengl();
+            // [2026-12-24 第二十轮] 用「桌面全屏」而不是独占全屏:独占全屏要按建窗时的尺寸去匹配显示模式,切后台、锁屏、
+            // 折叠屏开合回来时屏幕尺寸对不上就匹配失败,全屏样式不再补上,状态栏、导航栏一直留在画面上。
+            wb.fullscreen_desktop().opengl();
             // [同步 iOS 2026-09-16] 移植自 iOS 分支 c9ad2b6:真机默认开高 DPI(原生像素呈现,画面清晰),MOLE_HIDPI=0 可关;
             // 其它平台(安卓全屏)保持环境变量 opt-in。iOS 没有环境变量,沿用 env 门控会退回点分辨率而变糊。
             let hidpi = std::env::var("MOLE_HIDPI")
@@ -755,7 +1334,33 @@ impl Window {
                 wb.allow_highdpi();
                 log!("[MOLE-RES] HiDPI 开启(allow_highdpi):drawable=设备原生像素");
             }
-            wb.build().unwrap()
+            let built = wb.build().unwrap();
+            // [2026-10-06 第九轮 R9-B4] 记一行物理屏与画布尺寸。玩家日志证实多台手机的画布比物理屏窄约 3.8%(系统让开挖孔),
+            // [2026-12-24 第二十轮] 所以画面改成伸进挖孔一侧铺满(MainActivity.extendIntoCutout),逻辑屏改按画布算
+            // (建好 Window 之后的 fit_logical_screen_to_canvas):仍被系统让位、信箱窗口、分屏启动时也不变形。
+            #[cfg(target_os = "android")]
+            {
+                let phys = screen_size;
+                let win = built.size();
+                let draw = built.drawable_size();
+                let phys_l = (phys.0.max(phys.1), phys.0.min(phys.1));
+                let draw_l = (draw.0.max(draw.1), draw.0.min(draw.1));
+                let squash = if draw_l.0 > 0 && draw_l.1 > 0 && phys_l.1 > 0 {
+                    (phys_l.0 as f64 / phys_l.1 as f64) / (draw_l.0 as f64 / draw_l.1 as f64)
+                } else {
+                    1.0
+                };
+                log!(
+                    "[MOLE-RES] 安卓 物理屏 {}x{},画布 window.size() {}x{} / drawable_size() {}x{};物理屏宽高比 ÷ 画布宽高比 = {:.4}{}",
+                    phys.0, phys.1, win.0, win.1, draw.0, draw.1, squash,
+                    if (squash - 1.0).abs() > 0.005 {
+                        "(系统没把整块屏给我们:刘海让位、信箱窗口或分屏)"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            built
         } else if fullscreen {
             let (width, height) = video_ctx.display_bounds(0).unwrap().size();
             let window = video_ctx
@@ -766,8 +1371,8 @@ impl Window {
                 .unwrap();
             window
         } else {
-            let (width, height) =
-                size_for_orientation(device_family, device_orientation, scale_hack);
+            let (width, height) = test_canvas()
+                .unwrap_or_else(|| size_for_orientation(device_family, device_orientation, scale_hack));
             // [MoleWorld] 窗口可自由改变大小、拉伸适配屏幕(用户要求)。.resizable()
             // 开放拖拽缩放;set_minimum_size 防止缩到 0。画面缩放在 viewport() 里按窗口
             // 实际 drawable_size 算(自由拉伸铺满),触摸映射沿用 viewport() 自动跟随。
@@ -780,10 +1385,29 @@ impl Window {
             // 尺寸,viewport()/present/touch 都基于 drawable_size 一致,无需额外改。桌面不开。
             #[cfg(target_os = "ios")]
             builder.allow_highdpi();
+            // [2026-10-06] iPad 隐藏状态栏:iOS 不走 rotatable_fullscreen,走这条普通窗口分支,窗口既不是全屏也不是无边框。
+            // SDL 的 -[SDL_uikitviewcontroller prefersStatusBarHidden](SDL_uikitviewcontroller.m:207-211)只在
+            // FULLSCREEN|BORDERLESS 时返回 YES,UIKit_CreateWindow(SDL_uikitwindow.m:206-211)也按同一标志设 statusBarHidden;
+            // iPhone 横屏时系统默认不显示状态栏所以没露馅,iPad 横屏照常显示,时间/电量叠在游戏画面顶上。
+            // 加无边框标志即可隐藏;iOS 上 SDL 的视图帧本来就是整块 UIWindow(UIKit_ComputeViewFrame 不扣状态栏),画面与触摸
+            // 换算不变。原版 iPad 也不显示状态栏(游戏 Info.plist UIStatusBarHidden = true)。
+            // 无边框在 SDL 默认还会把屏幕边缘系统手势全部延迟(preferredScreenEdgesDeferringSystemGestures 返回 UIRectEdgeAll,
+            // 回主屏、控制中心都要划两次);设 SDL_IOS_HIDE_HOME_INDICATOR=1:主屏指示条闲置时自动隐藏,手势照常一次生效。
+            #[cfg(target_os = "ios")]
+            {
+                builder.borderless();
+                sdl2::hint::set("SDL_IOS_HIDE_HOME_INDICATOR", "1");
+            }
             let mut window = builder.build().unwrap();
             window.set_minimum_size(256, 192).ok();
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            fit_window_into_usable_area(&video_ctx, &mut window);
             window
         };
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        stop_idle_text_input();
+        #[cfg(target_os = "ios")]
+        ios_touch_cancel::install();
 
         if env::consts::OS == "android" {
             // Sanity check
@@ -801,18 +1425,6 @@ impl Window {
         let controller_ctx = sdl_ctx.game_controller().unwrap();
 
         let sensor_ctx = sdl_ctx.sensor().unwrap();
-        let mut accelerometer: Option<sdl2::sensor::Sensor> = None;
-        if let Ok(num_sensors) = sensor_ctx.num_sensors() {
-            for sensor_idx in 0..num_sensors {
-                if let Ok(sensor) = sensor_ctx.open(sensor_idx) {
-                    if sensor.sensor_type() == sdl2::sensor::SensorType::Accelerometer {
-                        log!("Accelerometer detected: {}.", sensor.name());
-                        accelerometer = Some(sensor);
-                        break;
-                    }
-                }
-            }
-        }
 
         #[cfg(target_os = "macos")]
         let max_height = window.size().1;
@@ -850,14 +1462,17 @@ impl Window {
                 active: false,
             },
             stick_active: false,
-            _sensor_ctx: sensor_ctx,
-            accelerometer,
+            sensor_ctx,
+            accelerometer: None,
+            gyroscope: None,
+            tilt: motion::Tilt::default(),
             virtual_cursor_last: None,
             virtual_cursor_last_unsticky: None,
             virtual_accelerometer_last: None,
             pinch: None,
             mouse_left_down: false,
             mouse_drag: None,
+            touch_drag: HashMap::new(),
             window_minimized: false,
             on_main_stack: true,
         };
@@ -897,6 +1512,24 @@ impl Window {
         // 不是 iOS 专属;仍保留这一行,因为排查 iOS 真机 present 黑屏要看这个非 0 的默认 FBO。
         log!("[present] SDL 窗口默认 framebuffer={} renderbuffer={}", window_default_fbo, window_default_rbo);
         window.internal_gl_ins = Some(gl_ins);
+        // [2026-10-24] 起拖阈值要等 GL 视图建好再算:iOS 上建窗后、GL 上下文创建前 SDL_GL_GetDrawableSize 返回的是【点】
+        // (iPhone 17 Pro 为 874×402),按像素 DPI 一除阈值被放大 3 倍、一律截到上限 24 点;此时才是原生像素(2622×1206)。
+        // [2026-12-24 第二十轮] 安卓:画布落定(最多等 1 秒)再定起拖阈值和逻辑屏、画启动图。尺寸由界面线程即时更新,
+        // 这里只等,不取事件。
+        #[cfg(target_os = "android")]
+        {
+            let started = Instant::now();
+            while window.canvas_in_transition() && started.elapsed() < Duration::from_secs(1) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            log!(
+                "[MOLE-RES] 画布落定,等了 {}ms:{:?}",
+                started.elapsed().as_millis(),
+                window.drawable_size()
+            );
+        }
+        window.refresh_touch_drag_slop();
+        window.fit_logical_screen_to_canvas();
 
         if window.splash_image.is_some() {
             window.display_splash();
@@ -920,6 +1553,19 @@ impl Window {
             return;
         }
         self.last_polled = now;
+
+        // [2026-10-06 第九轮 R9-B1] 系统自己收起了屏幕键盘(安卓返回键 → SDLActivity DummyEdit.onKeyPreIme →
+        // onNativeKeyboardFocusLost → SDL_StopTextInput;iPad 键盘右下角收起键 → keyboardWillHide: → SDL_StopTextInput),
+        // touchHLE 不知情,文本输入标志会一直停在 true(物理 T 键被当字符、滚轮捏合被挡)。这里只做单向同步:标志为 true
+        // 而 SDL 已不在文本输入时把标志清掉。绝不能直接用 SDL_IsTextInputActive() 赋值——桌面 SDL_VideoInit 在没有屏幕
+        // 键盘时默认开着文本输入(SDL_video.c:555-556),直接赋值会让桌面标志恒为 true。输入框本身的第一响应者不动,
+        // 再点同一个框时由 -[UITextField becomeFirstResponder] 的早退分支重新 start_text_input 弹出键盘。
+        if MOLE_TEXT_INPUT_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+            && unsafe { sdl2_sys::SDL_IsTextInputActive() } == sdl2_sys::SDL_bool::SDL_FALSE
+        {
+            MOLE_TEXT_INPUT_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+            log!("[文本输入] 系统收起了键盘(返回键 / 收起键),同步清掉文本输入标志");
+        }
 
         // [2026-10-04 第八轮 R8-D4] 终端关掉(SIGHUP)、Windows 注销/关机置的退出请求,见 HOST_QUIT_REQUESTED。
         if HOST_QUIT_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
@@ -1076,9 +1722,8 @@ impl Window {
         /// 滚轮停下 PINCH_IDLE_TIMEOUT 后由 poll_for_events 末尾统一结束([复核修 2026-09-15] R1-3:
         /// 以 TouchesCancel 结束,见 end_wheel_pinch)。已按下的虚拟手指绝不再发 Down。
         fn handle_wheel_pinch(window: &mut Window, notches_int: i32, notches_precise: f32) {
-            // 不合成的情形:开关关闭 / 正在输入文字 / 修改器菜单打开(uikit.rs 会把 Down 当成点菜单)。
-            if !wheel_pinch_enabled()
-                || MOLE_TEXT_INPUT_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+            // 不处理的情形:正在输入文字 / 修改器菜单打开(uikit.rs 会把 Down 当成点菜单)。
+            if MOLE_TEXT_INPUT_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
                 || crate::mole_menu::is_open()
             {
                 return;
@@ -1088,21 +1733,33 @@ impl Window {
             if window.mouse_left_down && mouse.left() {
                 return;
             }
-            let mut delta = if notches_precise != 0.0 && notches_precise.is_finite() {
+            let raw = if notches_precise != 0.0 && notches_precise.is_finite() {
                 notches_precise
             } else {
                 notches_int as f32
             };
-            if wheel_pinch_inverted() {
-                delta = -delta;
-            }
-            let delta = delta.clamp(-PINCH_MAX_NOTCHES_PER_EVENT, PINCH_MAX_NOTCHES_PER_EVENT);
-            if delta == 0.0 {
+            let raw = raw.clamp(-PINCH_MAX_NOTCHES_PER_EVENT, PINCH_MAX_NOTCHES_PER_EVENT);
+            if raw == 0.0 {
                 return;
             }
+            let mut cursor = (mouse.x() as f32, mouse.y() as f32);
+            // [2026-11-07] 诊断注入 fwheel 指定的光标位置(归一化,窗口左上为原点),见 mole_diag。
+            if let Some((nx, ny)) = crate::mole_diag::take_wheel_cursor_override() {
+                let (w, h) = window.window.size();
+                cursor = (nx * w as f32, ny * h as f32);
+            }
+            // [2026-11-07 第十九轮] 每个滚轮事件都交给 uikit 试着滚动光标下的列表(见 Event::WheelScroll);
+            // 光标在列表上时下面合成的虚拟双指会被 ui_touch 的 wheel_pinch_allowed_for 挡下,两者不会同时生效。
+            // 方向不受 wheel_pinch_inverted(那是缩放方向的个人设置)影响。
+            let at = transform_input_coords(window, cursor, false);
+            window.event_queue.push_back(Event::WheelScroll(at, raw));
+            // 地图缩放(虚拟双指)受开关控制。
+            if !wheel_pinch_enabled() {
+                return;
+            }
+            let delta = if wheel_pinch_inverted() { -raw } else { raw };
             let now = Instant::now();
             if window.pinch.is_none() {
-                let cursor = (mouse.x() as f32, mouse.y() as f32);
                 let Some(p) = begin_wheel_pinch(window, cursor, now) else {
                     return;
                 };
@@ -1205,6 +1862,14 @@ impl Window {
                         | sdl2::event::WindowEvent::Resized(w, h),
                     ..
                 } => {
+                    // [2026-10-24] 画布尺寸变了(iPhone Duo 开合、窗口缩放)→ 按新画布重算触屏起拖阈值(只在安卓/iOS 生效)。
+                    self.refresh_touch_drag_slop();
+                    // [2026-10-29] 手机上记一笔画布尺寸变化(iPhone Duo 展开/合上、安卓折叠屏开合),真机排查开合问题时能对上时间点。
+                    // SizeChanged 与 Resized 常成对到达,同一尺寸只记一次。
+                    if system_sized_canvas() {
+                        self.fit_logical_screen_to_canvas();
+                        self.log_canvas_size_change();
+                    }
                     // 仅显式 --lock-aspect(且非全屏)才 set_size 锁窗口比例。
                     if self.lock_aspect
                         && !self.fullscreen
@@ -1257,6 +1922,7 @@ impl Window {
                 }
                 E::KeyDown {
                     keycode: Some(sdl2::keyboard::Keycode::T),
+                    repeat: false,
                     ..
                 } if !MOLE_TEXT_INPUT_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) => {
                     // 菜单打开后 uikit.rs 会吞掉 Move/Up,先抬起虚拟双指,免得游戏里残留按住的触点。
@@ -1300,6 +1966,14 @@ impl Window {
                     }
                     continue;
                 }
+                #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                E::Window {
+                    win_event: sdl2::event::WindowEvent::FocusGained,
+                    ..
+                } => {
+                    stop_idle_text_input();
+                    continue;
+                }
                 // [2026-09-24 第四轮 K15 I1-8] 窗口失焦:丢掉鼠标起拖状态,不跨焦点沿用上一次按下的判定
                 // (之后若左键仍按着移动,按原样下发;下一次按下重新开始判定)。窗口事件在下面的翻译里本来
                 // 就走 `_ => continue` 不入队,这里 continue 不改变其它行为。
@@ -1308,11 +1982,27 @@ impl Window {
                     ..
                 } => {
                     self.mouse_drag = None;
+                    // [2026-10-05 第九轮 R9-B8] 触屏起拖状态同理清掉:之后仍按着的手指移动/抬起按原样下发。
+                    // 失焦后仍可能先移动、再被系统取消。把暂存位移放回原本的位置，
+                    // 后续的真实移动会按正常规则与它合并，不能等到取消时再补旧坐标。
+                    let pending: HashMap<_, _> = self.touch_drag.drain()
+                        .filter_map(|(id, drag)| {
+                            drag.last.filter(|_| !drag.broke).map(|p| (FingerId::Touch(id), p))
+                        })
+                        .collect();
+                    if !pending.is_empty() {
+                        self.event_queue.push_back(Event::TouchesMove(pending));
+                    }
+                    // [2026-12-24 第二十轮] 安卓:划掉应用前先尽快存一次档,见 request_local_save_soon。
+                    #[cfg(target_os = "android")]
+                    crate::mole_items::request_local_save_soon();
                     continue;
                 }
                 _ => {}
             }
 
+            // [2026-10-10 触摸 P0] 触屏越过起拖阈值时要先补发的中间点(见 touch_slop_move),在本次事件入队后插到它前面。
+            let mut slop_prefix: HashMap<FingerId, Coords> = HashMap::new();
             self.event_queue.push_back(match event {
                 E::Quit { .. } => Event::Quit,
                 E::MouseButtonDown {
@@ -1327,6 +2017,8 @@ impl Window {
                     self.mouse_drag = Some(MouseDragState {
                         down: coords,
                         broke: false,
+                        last: None,
+                        down_at: Instant::now(),
                     });
                     Event::TouchesDown(HashMap::from([(FingerId::Mouse, coords)]))
                 }
@@ -1341,14 +2033,23 @@ impl Window {
                     // 下发,此后本次按下内不再抑制。ui_touch 的 previous_location 是上一次下发的位置(即按下点),所以第一个 Move
                     // 的位移包含了被抑制的那几个点,地图平移不会永久少走这段距离,只是起拖晚了一点。
                     // mouse_drag 为 None(没看到按下,例如在窗口外按下再拖进来)时按原样下发。
+                    // [2026-11-07 第十九轮 R19-E-2] 照触屏(5e8b429)补上:阈值内记下最后一个与按下点不同的坐标,越过阈值时先把它
+                    // 作为一次移动补发(slop_prefix,插在本次移动之前)。切水果 -[TouchTrailLayer ccTouchMoved:...]@0x143e20 只拿下发的
+                    // 采样点逐个 checkLists:touchPos:,从水果边缘起刀、阈值内就划出水果时,水果里的那个点以前被吞掉,这一刀落空。
                     let slop = mouse_drag_slop();
                     if let Some(drag) = self.mouse_drag.as_mut() {
                         if !drag.broke {
                             let (dx, dy) = (coords.0 - drag.down.0, coords.1 - drag.down.1);
                             if (dx * dx + dy * dy).sqrt() < slop {
+                                if coords != drag.down {
+                                    drag.last = Some(coords);
+                                }
                                 continue;
                             }
                             drag.broke = true;
+                            if let Some(last) = drag.last.take() {
+                                slop_prefix.insert(FingerId::Mouse, last);
+                            }
                             log_dbg!(
                                 "[鼠标起拖] 越过 {}pt 阈值,开始下发移动:按下点 {:?} → {:?}",
                                 slop,
@@ -1372,7 +2073,7 @@ impl Window {
                     // 否则 UITouch 的 previous_location(按下点)与抬起点之间会凭空多出几点位移。
                     // 越过阈值的拖动按真实坐标抬起。
                     let coords = match self.mouse_drag.take() {
-                        Some(MouseDragState { down, broke: false }) => {
+                        Some(MouseDragState { down, broke: false, .. }) => {
                             if down != coords {
                                 log_dbg!(
                                     "[鼠标起拖] 未越过 {}pt 阈值,抬起按按下点 {:?} 上报(实际 {:?})",
@@ -1544,6 +2245,9 @@ impl Window {
                     // means "pause". The TRUE background is a separate event
                     // (AppDidEnterBackground) below.
                     log!("Received app-will-resign-active event.");
+                    // [2026-10-07 第十一轮 R11-P2-3] 先向系统申请后台执行时间,让随后在运行循环里才跑的原版失活/进后台存档
+                    // 能跑完(见 ios_save_task)。
+                    ios_save_task::begin();
                     // [MoleWorld iOS] 不再 assert:重负载帧(好友村等)单帧 drawScene 跑很久会饿死
                     // 事件循环,iOS 的 resign→background 会在 pop_event 消费前接连到达;旧 assert 在
                     // 第二个事件上 panic = 画面定格的"彻底冻死"。改为优先级语义:resign 不覆盖已挂起
@@ -1609,12 +2313,18 @@ impl Window {
                     // [补完 2026-09-15] 上游 TODO(回到前台后重新打开轮询)已实现:Android 上
                     // frameworks/uikit.rs 先在模拟器线程给游戏发失活/进后台回调,再调
                     // [Window::suspend_until_foreground] 自己 poll 等回前台,返回前把轮询恢复为 true。
-                    // 这里暂停轮询仍然必要:SDL(BLOCK_ON_PAUSE=0)在 SDL_APP_DIDENTERBACKGROUND 被取走后的
+                    // 这里暂停轮询仍然必要:SDL 在 SDL_APP_DIDENTERBACKGROUND 被取走后的
                     // 下一次 pump 就会备份 EGL 上下文(MakeCurrent NULL);若继续轮询,游戏还没收到失活回调、
                     // 可能还在画帧,上下文就被摘掉了。停轮询把这一步推迟到挂起循环里、游戏回调跑完之后。
                     // [同步 2026-09-24] iOS 不走这里,见上面 cfg(target_os = "ios") 的几个臂。
                     self.enable_event_polling = false;
                     continue;
+                }
+                // [2026-10-06 第十轮 R10-A3] 系统低内存警告以前落到 `_ => continue` 被丢掉,游戏从没收到过
+                //   applicationDidReceiveMemoryWarning:。入队,由 frameworks/uikit.rs 在运行循环里转发。
+                E::AppLowMemory { .. } => {
+                    log!("[生命周期] 收到系统低内存警告");
+                    Event::AppLowMemory
                 }
                 #[cfg(not(target_os = "ios"))]
                 E::AppTerminating { .. } => {
@@ -1629,6 +2339,9 @@ impl Window {
                     finger_id,
                     x,
                     y,
+                    dx,
+                    dy,
+                    pressure,
                     ..
                 }
                 | E::FingerMotion {
@@ -1636,6 +2349,9 @@ impl Window {
                     finger_id,
                     x,
                     y,
+                    dx,
+                    dy,
+                    pressure,
                     ..
                 }
                 | E::FingerDown {
@@ -1643,9 +2359,20 @@ impl Window {
                     finger_id,
                     x,
                     y,
+                    dx,
+                    dy,
+                    pressure,
                     ..
                 } => {
                     log_dbg!("Starting multi-touch for {:?}", event);
+                    // [2026-10-11 触摸 P0] 只有压力变了、坐标没变的移动不算移动(见合并循环里同样的处理)。
+                    if matches!(event, E::FingerMotion { .. }) && dx == 0.0 && dy == 0.0 {
+                        continue;
+                    }
+                    // [2026-10-10 触摸 P0] 系统取消的触摸:安卓 SDLSurface.java 对 ACTION_CANCEL、iOS ios_touch_cancel 对
+                    // touchesCancelled 都发压力 -1 的抬起(见两处注释)。
+                    // 正常抬起压力恒非负。这组抬起改为 TouchesCancel,合并循环只把同样是取消的抬起并进来。
+                    let cancelled = matches!(event, E::FingerUp { .. }) && pressure < 0.0;
                     // To implement multi-touch we accumulate here same touch
                     // events at the same timestamp. This is consistent with
                     // UIKit, but could be broken if events come out of order.
@@ -1662,11 +2389,19 @@ impl Window {
                             _ => log_dbg!("Next possible multi-touch event: {:?}", next),
                         }
                         match next {
+                            // [2026-10-11 触摸 P0] 只有压力变了、坐标没变的 FingerMotion 直接丢掉、不打断合并。SDL_SendTouchMotion
+                            // 只在坐标和压力都没变时才不发(SDL_touch.c),安卓每次 ACTION_MOVE 都带上全部按着的手指,静止手指的
+                            // 压力几乎每帧在变,于是不停发坐标不变的移动。ui_touch 的两指补报(e02b64f)以「SDL 只对坐标真变了的
+                            // 手指发移动」为前提,这类事件会把一根搭着不动的手指补报成零位移移动,拖地图变成缩放。
+                            E::FingerMotion { dx, dy, .. } if dx == 0.0 && dy == 0.0 => {
+                                continue;
+                            }
                             E::FingerUp {
                                 timestamp,
                                 finger_id,
                                 x,
                                 y,
+                                pressure,
                                 ..
                             }
                             | E::FingerMotion {
@@ -1674,6 +2409,7 @@ impl Window {
                                 finger_id,
                                 x,
                                 y,
+                                pressure,
                                 ..
                             }
                             | E::FingerDown {
@@ -1681,14 +2417,30 @@ impl Window {
                                 finger_id,
                                 x,
                                 y,
+                                pressure,
                                 ..
-                            } if timestamp == curr_timestamp && next.is_same_kind_as(&event) => {
+                            } if timestamp.wrapping_sub(curr_timestamp) <= MULTI_TOUCH_MERGE_MS
+                                && next.is_same_kind_as(&event)
+                                && !map.contains_key(&FingerId::Touch(finger_id))
+                                && (!matches!(next, E::FingerUp { .. }) || (pressure < 0.0) == cancelled) =>
+                            {
+                                // [2026-10-06 第九轮 R9-B3] 合并窗口从「毫秒时间戳完全相等」放宽到「与首条相差不超过
+                                // MULTI_TOUCH_MERGE_MS 毫秒、且该手指还不在本组里」。安卓 SDLSurface.onTouch 对一次 ACTION_MOVE
+                                // 逐个 pointer 调 onNativeTouch,每条的时间戳是各自入队时的 SDL_GetTicks(),跨毫秒就被拆成
+                                // 两次单指 TouchesMove:-[GameManager processTouch:withType:] 0x1a6f8 见 count==1 走单指平移
+                                // (地图被拖走一截、ObjSelector 置 isMoved),count≥2 才 0x1a7ce zoom:touch2:,缩放一顿一顿。
+                                // 同一手指的第二条一出现就停止合并,单指连续移动仍逐条下发(切水果轨迹不变);不跨 Down/Up/Cancel。
                                 let abs_coords = finger_absolute_coords(self, (x, y));
                                 let coords = transform_input_coords(self, abs_coords, false);
                                 map.insert(FingerId::Touch(finger_id), coords);
                             }
-                            E::MultiGesture { timestamp, .. } if timestamp == curr_timestamp => {
+                            E::MultiGesture { .. } => {
                                 // TODO: handle gestures
+                                // [2026-10-10 触摸 P0] 以前只认与首条时间戳完全相等的 MultiGesture。SDL 在两指及以上时于每次
+                                // 触点移动后自动追加一条 SDL_MULTIGESTURE(SDL_gesture.c),安卓 onNativeTouch 逐个手指入队、
+                                // 跨毫秒时它的时间戳与首条不等,就落到下面的 `_` 分支把合并循环打断:后面同一帧另一根手指的移动
+                                // 单独成一次单指 TouchesMove,6f60d7b 的同帧合并失效,捏合又一顿一顿、地图被拖。手势事件本来就
+                                // 不处理(外层也是 `_ => continue` 丢掉),在合并循环里无条件跳过即可。
                                 continue;
                             }
                             _ => {
@@ -1702,10 +2454,44 @@ impl Window {
                         }
                     }
                     log_dbg!("Finishing multi-touch for {:?} with {:?}", event, map);
+                    // [2026-10-05 第九轮 R9-B8] 单指起拖阈值(见 touch_drag_slop)。
                     match event {
-                        E::FingerUp { .. } => Event::TouchesUp(map),
-                        E::FingerMotion { .. } => Event::TouchesMove(map),
-                        E::FingerDown { .. } => Event::TouchesDown(map),
+                        E::FingerUp { .. } if cancelled => {
+                            for finger in map.keys() {
+                                if let FingerId::Touch(id) = *finger {
+                                    // [2026-11-07 第十九轮 R19-A-2] 没越过起拖阈值、但有被压住的位移时,先把最后一个被压住的点
+                                    // 作为一次移动补发(插在取消之前,见下方 slop_prefix),游戏看到的是原版的「按下 → 移动 → 取消」。
+                                    // 原版真机上 UIKit 对任何位移都发 touchesMoved,系统取消到来前手指几乎总已动过;我们把阈值内的
+                                    // 位移全压住,游戏只看到「按下 → 取消」:-[CCScrollView ccTouchCancelled:]@0x900c8 改发
+                                    // ccTouchEnded:,-[CCTableView ccTouchEnded:]@0x91da0 见 touchMoved_==0 就 table:cellTouched:
+                                    // ——仓库物品被取出、种子被种下、礼物被送出(安卓边缘返回手势、防误触、来电等)。
+                                    // 零位移的取消照原版处理。
+                                    if let Some(drag) = self.touch_drag.remove(&id) {
+                                        if !drag.broke {
+                                            if let Some(last) = drag.last {
+                                                slop_prefix.insert(*finger, last);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            log!("[触摸] 系统取消了 {} 根手指的触摸,按取消交给游戏(不算点击)", map.len());
+                            Event::TouchesCancel(map)
+                        }
+                        E::FingerUp { .. } => {
+                            touch_slop_up(&mut self.touch_drag, &mut map, &mut slop_prefix);
+                            Event::TouchesUp(map)
+                        }
+                        E::FingerMotion { .. } => {
+                            if !touch_slop_move(&mut self.touch_drag, &mut map, &mut slop_prefix) {
+                                continue;
+                            }
+                            Event::TouchesMove(map)
+                        }
+                        E::FingerDown { .. } => {
+                            touch_slop_down(&mut self.touch_drag, &map);
+                            Event::TouchesDown(map)
+                        }
                         _ => unreachable!(),
                     }
                 }
@@ -1723,6 +2509,7 @@ impl Window {
                 // would pop the menu instead of inserting the character.
                 E::KeyDown {
                     keycode: Some(sdl2::keyboard::Keycode::T),
+                    repeat: false, // 按住不放时系统会一直重发,菜单会一开一关闪个不停
                     ..
                 } if !MOLE_TEXT_INPUT_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) => {
                     echo!("T pressed, toggling MoleWorld debug menu.");
@@ -1736,7 +2523,8 @@ impl Window {
                     Event::TextInput(TextInputEvent::Backspace)
                 }
                 E::KeyDown {
-                    keycode: Some(sdl2::keyboard::Keycode::Return),
+                    keycode:
+                        Some(sdl2::keyboard::Keycode::Return | sdl2::keyboard::Keycode::KpEnter),
                     ..
                 } => {
                     log_dbg!("SDL TextInput Return");
@@ -1747,7 +2535,17 @@ impl Window {
                     Event::TextInput(TextInputEvent::Text(text))
                 }
                 _ => continue,
-            })
+            });
+            if !slop_prefix.is_empty() {
+                let main = self.event_queue.pop_back().unwrap();
+                self.event_queue.push_back(Event::TouchesMove(slop_prefix));
+                self.event_queue.push_back(main);
+            } else {
+                // [2026-12-13 第十九轮补查 R19X-MG-1] 小游戏里不合并(见 mole_cheats::MINI_GAME_ACTIVE)。
+                if !crate::mole_cheats::MINI_GAME_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+                    coalesce_queued_touch_move(&mut self.event_queue);
+                }
+            }
         }
 
         // [扫描修 2026-09-15] F12-2:滚轮停下 PINCH_IDLE_TIMEOUT(约 150ms)后结束两根虚拟手指
@@ -1813,6 +2611,51 @@ impl Window {
     /// 结束,两边一起清,回来后第一下按键/触摸重新从"按下"开始:不会出现窗口侧以为还按着、只发移动
     /// (ui_touch 不认识而丢掉),也不会让右键倾斜一直生效。只改字段、不调 SDL,可以在协程栈上调用。
     /// 其它事件(Quit、WindowMinimized/Restored、EnterDebugger 等)保留。返回丢掉的事件数。
+    /// [2026-11-07 第十九轮 R19-A-2 补全] 外部取消(切后台挂起、打开修改器菜单、系统原生弹窗)之前调用:取出还没越过
+    /// 起拖阈值、但有位移被阈值压住的手指(触屏手指与鼠标左键)最后一个被压住的点,并清掉这条记录(不再重复补发)。
+    /// 调用方在发取消之前先把它们作为一次移动交给游戏,游戏看到的是原版的「按下 → 移动 → 取消」,与 FingerUp 系统取消
+    /// 分支(a67f2ec)一致:列表格子上稍挪一下就被取消,-[CCTableView ccTouchEnded:]@0x91da0 见 touchMoved_ 已置位,
+    /// 不再当成点了这一格(仓库取出物品、待领取直接领取等)。已经交付的移动不重复补发;
+    /// 零位移的不补,原地被取消照原版当点击。切后台要在 discard_pending_input 清掉起拖状态之前取。
+    pub fn take_slop_suppressed_points(&mut self) -> HashMap<FingerId, Coords> {
+        let mut out = HashMap::new();
+        for (&id, drag) in self.touch_drag.iter_mut() {
+            if !drag.broke {
+                if let Some(last) = drag.last.take() {
+                    out.insert(FingerId::Touch(id), last);
+                }
+            }
+        }
+        if let Some(drag) = self.mouse_drag.as_mut() {
+            if !drag.broke {
+                if let Some(last) = drag.last.take() {
+                    out.insert(FingerId::Mouse, last);
+                }
+            }
+        }
+        // 挂起会抢在队列中的真实移动或取消前补发的移动之前。由后向前取每根手指
+        // 最后一个还没交给游戏的点。遇到新按下就舍弃它之后的移动，不能串到旧触点上。
+        // 调用方只把已按下且仍被游戏跟踪的触点交回去。
+        for event in self.event_queue.iter().rev() {
+            match event {
+                Event::TouchesMove(points) => {
+                    for (&finger, &point) in points {
+                        if matches!(finger, FingerId::Touch(_)) {
+                            out.entry(finger).or_insert(point);
+                        }
+                    }
+                }
+                Event::TouchesDown(points) => {
+                    for finger in points.keys() {
+                        out.remove(finger);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
     pub fn discard_pending_input(&mut self) -> usize {
         let before = self.event_queue.len();
         self.event_queue.retain(|event| {
@@ -1822,6 +2665,7 @@ impl Window {
                     | Event::TouchesMove(_)
                     | Event::TouchesUp(_)
                     | Event::TouchesCancel(_)
+                    | Event::WheelScroll(..)
                     | Event::TextInput(_)
                     | Event::ToggleMoleMenu
             )
@@ -1834,6 +2678,8 @@ impl Window {
         // [2026-09-24 第四轮 K15 I1-8] 游戏里的鼠标手指由调用方随后的 cancel_tracked_touches 以取消结束,
         // 窗口侧的起拖状态在这里一并清掉(回来后第一次按下重新开始判定)。
         self.mouse_drag = None;
+        // [2026-10-05 第九轮 R9-B8] 触屏手指的起拖状态一并清掉(游戏里仍按着的手指由 cancel_tracked_touches 取消)。
+        self.touch_drag.clear();
         self.dpad_state.left = false;
         self.dpad_state.right = false;
         self.dpad_state.up = false;
@@ -1857,7 +2703,8 @@ impl Window {
     /// `Environment::on_parent_stack_in_coroutine` 在主栈上调用本方法(Android 的 SDL poll 会走 JNI)。
     /// 挂起期间不跑 guest、不渲染:自己循环 poll SDL 事件,每轮排空队列后休眠 [SUSPEND_POLL_INTERVAL]
     /// ([补完 2026-09-15] 前 [SUSPEND_FAST_ROUNDS] 轮不休眠,见该常量)。
-    /// - Android(SDL_ANDROID_BLOCK_ON_PAUSE=0,vendor/SDL 的 Android_PumpEvents_NonBlocking):取走
+    /// - Android(下面按非阻塞泵 Android_PumpEvents_NonBlocking 说明;实际生效的是阻塞泵,见 Window::new 里那条提示的说明,
+    ///   备份上下文之后 pump 会停住直到回前台,其余次序相同):取走
     ///   SDL_APP_DIDENTERBACKGROUND 后,下一次 pump 置 isPaused,再下一次 pump 备份 EGL 上下文(MakeCurrent
     ///   NULL、backup_done=1;Java 侧 onNativeSurfaceDestroyed 最多等约 490ms 就是在等它,之后才销毁
     ///   EGLSurface)。[补完 2026-09-15] 注意 SDL_PollEvent 每个排空周期(取到 SDL_POLLSENTINEL 为止)只 pump
@@ -1878,6 +2725,11 @@ impl Window {
 
         assert!(self.on_main_stack);
         let started = Instant::now();
+        // 后台仍在泵 SDL 事件。停掉硬件采样，回前台再按挂起前的需求重开。
+        let resume_motion = self.accelerometer.is_some();
+        if resume_motion {
+            self.set_accelerometer_enabled(false);
+        }
         let deadline = match end {
             SuspendEnd::Foreground => None,
             SuspendEnd::Timer(duration) => Some(started + duration),
@@ -2016,7 +2868,17 @@ impl Window {
             std::thread::sleep(nap);
         };
 
+        // [2026-12-24 第二十轮] 折叠、分屏、改显示大小常发生在后台,尺寸事件在上面的循环里被略过了,回来补做一次
+        // poll_for_events 里那套。
+        if system_sized_canvas() {
+            self.refresh_touch_drag_slop();
+            self.fit_logical_screen_to_canvas();
+            self.log_canvas_size_change();
+        }
         dropped += self.discard_pending_input();
+        if resume_motion && matches!(outcome, SuspendOutcome::Resumed) {
+            self.set_accelerometer_enabled(true);
+        }
         self.enable_event_polling = true;
         // 让回来后的第一次 poll_for_events 不被 1/120s 的节流跳过。
         self.last_polled = Instant::now() - Duration::from_secs(1);
@@ -2057,6 +2919,40 @@ impl Window {
         let controller = self.controllers.remove(idx);
         log!("Warning: Controller disconnected: {}", controller.name());
     }
+
+    /// 仅在“左左右右”设置 UIAccelerometer 代理期间采样。
+    /// 必须在宿主主栈上调用，包括从后台恢复时。
+    pub fn set_accelerometer_enabled(&mut self, enabled: bool) {
+        assert!(self.on_main_stack);
+        if !enabled {
+            self.gyroscope = None;
+            self.accelerometer = None;
+            self.tilt.reset();
+            return;
+        }
+        if self.accelerometer.is_some() {
+            return;
+        }
+        // 安卓枚举的是所有类型的传感器。先看类型，避免为无关设备创建事件队列。
+        use sdl2_sys::SDL_SensorType::{SDL_SENSOR_ACCEL, SDL_SENSOR_GYRO};
+        let count = self.sensor_ctx.num_sensors().unwrap_or(0);
+        let open = |kind| {
+            (0..count)
+                .filter(|&i| unsafe { sdl2_sys::SDL_SensorGetDeviceType(i as i32) } == kind)
+                .find_map(|i| self.sensor_ctx.open(i).ok())
+        };
+        self.accelerometer = open(SDL_SENSOR_ACCEL);
+        if self.accelerometer.is_some() {
+            if cfg!(any(target_os = "ios", target_os = "android")) {
+                self.gyroscope = open(SDL_SENSOR_GYRO);
+            }
+            log!(
+                "[体感] 开始采样，陀螺仪{}",
+                if self.gyroscope.is_some() { "已启用" } else { "未启用，仅用加速度计" }
+            );
+        }
+    }
+
     pub fn print_accelerometer_notice(&self, options: &Options) {
         log!("This app uses the accelerometer.");
 
@@ -2091,18 +2987,39 @@ impl Window {
     pub fn get_acceleration(&self, options: &Options) -> (f32, f32, f32) {
         if self.controllers.is_empty() || !options.analog_stick_tilt_controls {
             if let Some(ref accelerometer) = self.accelerometer {
-                let data = accelerometer.get_data().unwrap();
-                let sdl2::sensor::SensorData::Accel(data) = data else {
-                    panic!();
+                use sdl2::sensor::SensorData;
+                // SDL 的加速度与 UIAcceleration 正负相反，单位是米每平方秒。
+                // 陀螺仪已经用机身弧度每秒表示，不要对它做同样的取反。
+                let accel = match accelerometer.get_data() {
+                    Ok(SensorData::Accel(a)) => Some(a.map(|v| -v / 9.80665)),
+                    _ => None,
                 };
-                let [x, y, z] = data;
-                // UIAcceleration reports acceleration towards gravity, but SDL2
-                // reports acceleration away from gravity.
-                let (x, y, z) = (-x, -y, -z);
-                // UIAcceleration reports acceleration in units of g-force, but
-                // SDL2 reports acceleration in units of m/s^2.
-                let gravity: f32 = 9.80665; // SDL_STANDARD_GRAVITY
-                let (x, y, z) = (x / gravity, y / gravity, z / gravity);
+                let gyro = match self.gyroscope.as_ref().map(|s| s.get_data()) {
+                    Some(Ok(SensorData::Gyro(w))) => Some(w),
+                    _ => None,
+                };
+                // 先在设备自然坐标融合，再按原来的机身方向一次性换轴。
+                let [x, y, z] = self.tilt.sample(Instant::now(), accel, gyro);
+                // [2026-10-06 第九轮 R9-B2] 自然横屏的安卓平板换算到 iPad 机身坐标(见 android_accel_to_ipad_body)。
+                #[cfg(target_os = "android")]
+                let (x, y) = {
+                    let rotation = android_display_rotation();
+                    static LOGGED: std::sync::atomic::AtomicU32 =
+                        std::sync::atomic::AtomicU32::new(u32::MAX);
+                    let code = rotation.unwrap_or(999);
+                    if LOGGED.swap(code, std::sync::atomic::Ordering::Relaxed) != code {
+                        log!(
+                            "[重力] 显示旋转码 {:?}:{}",
+                            rotation,
+                            if matches!(rotation, Some(0) | Some(180)) {
+                                "设备自然方向是横屏,加速度按 iPad 竖屏机身坐标换算 (y, -x)"
+                            } else {
+                                "设备自然方向是竖屏,原始轴即机身坐标,原样使用"
+                            }
+                        );
+                    }
+                    android_accel_to_ipad_body(x, y, rotation)
+                };
                 return (x, y, z);
             }
         }
@@ -2310,8 +3227,34 @@ impl Window {
                 attr.set_context_profile(sdl2::video::GLProfile::Compatibility);
             }
         }
+        // [2026-12-24 省电] iPhone、iPad:每次上屏都先清空窗口再整屏重画(见 present_frame),不需要上一帧留在画布里,
+        // 也用不到深度。SDL 默认却要求翻页后保留画布(系统每帧把整屏再拷一份),还配一块整屏的深度缓冲(每帧清一遍、
+        // 写回内存一遍),两样都是白白发热。
+        // 颜色则反过来:SDL 默认只要 16 位色(每个通道 5、6 位),游戏画布是 8 位的,拷过去就在天空、水面这些渐变上压出
+        // 一道道色带。要 8 位才跟别的平台一样。
+        #[cfg(target_os = "ios")]
+        {
+            attr.set_red_size(8);
+            attr.set_green_size(8);
+            attr.set_blue_size(8);
+            attr.set_depth_size(0);
+            unsafe {
+                sdl2_sys::SDL_GL_SetAttribute(sdl2_sys::SDL_GLattr::SDL_GL_RETAINED_BACKING, 0);
+            }
+        }
 
         let gl_ctx = self.window.gl_create_context()?;
+        // [2026-12-24 第二十轮] 没装显卡驱动的电脑、远程桌面只有 OpenGL 1.1:SDL 要不到 2.1 就退回 1.1 还算成功,要到第一次
+        // 用离屏画布才崩,弹出来是一句英文。这里就当没建起来,让 create_gles1_ctx 弹中文说明。没有这个函数本来也玩不了。
+        #[cfg(windows)]
+        if matches!(version, GLVersion::GL21Compat)
+            && self
+                .video_ctx
+                .gl_get_proc_address("glGenFramebuffersEXT")
+                .is_null()
+        {
+            return Err("only OpenGL 1.1 is available".to_string());
+        }
 
         // [MoleWorld] macOS 26 的窗口服务器对【未同步上屏】的 GL 窗口(尤其独立 Space + 高频刷新)
         // 会合成出闪烁(渲染内容平滑、上屏却闪)。MOLE_VSYNC 让 swap 同步到显示器刷新来消除:
@@ -2626,7 +3569,7 @@ impl Window {
                 sdl2_sys::SDL_SetWindowResizable(window_raw, sdl2_sys::SDL_bool::SDL_TRUE);
             }
             self.window
-                .set_fullscreen(sdl2::video::FullscreenType::True)
+                .set_fullscreen(sdl2::video::FullscreenType::Desktop)
                 .unwrap();
         }
 
@@ -2660,6 +3603,142 @@ impl Window {
 
     /// [MoleWorld 智能分辨率] 完整 drawable 尺寸(整个窗口/全屏区,像素)。present 传给
     /// present_frame 判断 letterbox 空白、做 --ambient-fill 环境补边。
+    /// [2026-10-24] 按当前画布与显示器 DPI 重算触屏起拖阈值(见 init_touch_drag_slop)。建窗完成后算一次,窗口尺寸变化
+    /// (iPhone Duo 展开/合上:内外屏物理尺寸不同,同样 768 个逻辑点对应的毫米数差约三分之一)时再算。
+    fn refresh_touch_drag_slop(&self) {
+        let (pw, ph) = self.device_family.portrait_size();
+        init_touch_drag_slop(&self.video_ctx, &self.window, pw.min(ph));
+    }
+
+    /// [2026-10-29] 画布尺寸变化时记一行日志:新画布像素、画布比例与游戏逻辑比例之差、当前视口。同一尺寸只记一次。
+    fn log_canvas_size_change(&self) {
+        static LAST: std::sync::Mutex<(u32, u32)> = std::sync::Mutex::new((0, 0));
+        let (dw, dh) = self.window.drawable_size();
+        {
+            let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+            if *last == (dw, dh) || dw == 0 || dh == 0 {
+                return;
+            }
+            *last = (dw, dh);
+        }
+        let (aw, ah) = size_for_orientation(self.device_family, self.device_orientation, self.scale_hack);
+        let canvas = dw.max(dh) as f32 / dw.min(dh) as f32;
+        let logical = aw.max(ah) as f32 / aw.min(ah).max(1) as f32;
+        log!(
+            "[MOLE-RES] 画布尺寸变化 {}x{}(比例 {:.4}),游戏逻辑比例 {:.4},相差 {:.2}%,视口 {:?}",
+            dw,
+            dh,
+            canvas,
+            logical,
+            (canvas / logical - 1.0).abs() * 100.0,
+            self.viewport()
+        );
+        // 画布与场景横竖不一致,就是又撞上了「横屏应用拿到竖的窗口」(iPad 错位),日志里一眼能看出来。
+        #[cfg(target_os = "ios")]
+        log!("[MOLE-RES] 当前场景 {:?}(点)", ios_scene_size());
+    }
+
+    /// 安卓:画布还在途中——整块屏还没转到横屏,或已经横过来但系统栏还没收(只差状态栏、导航栏那一条)。
+    /// 比 4:3 还方的屏幕怎么转都按 4:3 算,竖着也不用等。
+    #[cfg(target_os = "android")]
+    fn canvas_in_transition(&self) -> bool {
+        let Ok(db) = self.video_ctx.display_bounds(0) else {
+            return false;
+        };
+        let (long, short) = (
+            db.width().max(db.height()) as f32,
+            db.width().min(db.height()) as f32,
+        );
+        let (dw, dh) = self.window.drawable_size();
+        let (w, h) = (dw as f32, dh as f32);
+        let turning = h > w && w >= short * 0.97 && h >= long * 0.85 && long * 3.0 > short * 4.0;
+        let bars = w >= h && w >= long * 0.85 && h >= short * 0.80 && h < short * 0.97;
+        turning || bars
+    }
+
+    /// [2026-12-24 第二十轮] 手机、平板自动铺屏:逻辑屏按画布(系统实际给这个应用的大小)的比例算,而不是按整块物理屏。
+    /// 两者不一致的情形:系统让开刘海、安卓大屏把横屏应用放进信箱窗口、分屏或小窗里启动、先建竖屏画布再转横。
+    /// 建窗后调一次,游戏读到屏幕尺寸之前画布再变就再调;读过之后布局已定,先由 [Self::viewport] 等比居中补边,
+    /// 差得多再由 mole_reflow 找空闲时机重建场景。
+    pub fn fit_logical_screen_to_canvas(&self) {
+        if !system_sized_canvas()
+            || !fill_screen_requested()
+            || guest_portrait_override().is_some()
+            || SCREEN_SIZE_USED.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let Some((short, long)) = auto_portrait() else {
+            return;
+        };
+        let (dw, dh) = self.window.drawable_size();
+        if dw == 0 || dh == 0 {
+            return;
+        }
+        let dh = if is_narrow_window(&self.video_ctx, dw, dh) { dw * 3 / 4 } else { dh };
+        // 点与像素换算的零头(不到 0.5%)不算变化。
+        let canvas = (dw.max(dh) as f32 / dw.min(dh) as f32).clamp(4.0 / 3.0, fill_max_aspect());
+        if (canvas / (long as f32 / short as f32) - 1.0).abs() > 0.005 {
+            set_auto_portrait(self.device_family, dw, dh, "画布");
+        }
+    }
+
+    /// [2026-12-24 第二十轮] 游戏布局定死之后画布比例又变了:返回该换成的逻辑屏(短, 长),不用重排时返回 None
+    /// (桌面窗口、--logical-size、普通手机全屏恒为 None)。
+    pub fn reflow_target(&self) -> Option<(u32, u32)> {
+        if !system_sized_canvas()
+            || !fill_screen_requested()
+            || guest_portrait_override().is_some()
+            || !SCREEN_SIZE_USED.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return None;
+        }
+        let (short, long) = auto_portrait()?;
+        let (dw, dh) = self.window.drawable_size();
+        if dw == 0 || dh == 0 {
+            return None;
+        }
+        // 整块竖屏(手机还没转过来):等它转正。
+        if dh as f32 / dw as f32 > 1.9 && !is_narrow_window(&self.video_ctx, dw, dh) {
+            return None;
+        }
+        // 竖着的画布(上下分屏、窄窗口)里放横屏画面,4:3 占得最大。
+        let wide = dw >= dh;
+        let target = if wide {
+            compute_fill_portrait(short, dw, dh)
+        } else {
+            compute_fill_portrait(short, 4, 3)
+        };
+        let (new, now) = (target.1 as f32, long as f32);
+        let need = if wide {
+            REFLOW_MIN_GAIN_WIDE
+        } else {
+            REFLOW_MIN_GAIN_TALL
+        };
+        ((new / now).max(now / new) - 1.0 > need).then_some(target)
+    }
+
+    /// 只给 mole_reflow 用。会重算起拖阈值,安卓要进 Java 取 DPI,必须在主栈上调(on_parent_stack_in_coroutine)。
+    pub fn set_logical_screen_for_reflow(&self, (short, long): (u32, u32)) {
+        assert!(self.on_main_stack);
+        AUTO_PORTRAIT.store(
+            (u64::from(short) << 32) | u64::from(long),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let (dw, dh) = self.window.drawable_size();
+        log!(
+            "[MOLE-RES] 运行中重排:画布 {}x{} → guest 逻辑屏 portrait={}x{}(landscape={}x{})",
+            dw, dh, short, long, long, short
+        );
+        self.refresh_touch_drag_slop();
+    }
+
+    /// 只用于桌面测试(MOLE_TEST_CANVAS):运行中改画布大小,模拟折叠屏开合、分屏、iPad 窗口缩放。要在宿主主栈上调用。
+    pub fn resize_test_canvas(&mut self, width: u32, height: u32) -> bool {
+        assert!(self.on_main_stack);
+        test_canvas_active() && self.window.set_size(width, height).is_ok()
+    }
+
     pub fn drawable_size(&self) -> (u32, u32) {
         self.window.drawable_size()
     }
@@ -2682,25 +3761,30 @@ impl Window {
         //       (见 poll_for_events 的 E::Window 分支,custom_guest_size_active() 触发锁比例),且 fullscreen
         //       下 --fill-screen 的 guest 比例=屏比例 → 铺满即等比、不变形、【永远无黑边(连拖拽瞬间都不闪)】。
         //       这是用户要的「无级调节、无黑边、不拉伸」:拖窗口=无级改大小、恒填满;换比例需重启由
-        //       --fill-screen 按新屏重算(cocos2d-iphone v1 无 reshape 派发,不能运行时改 guest 逻辑屏重排)。
+        //       --fill-screen 按新屏重算(cocos2d 有改尺寸的通路,但各图层在 init 里就按当时的屏宽定好了位置,要重建场景
+        //       才会重新排版,见 mole_reflow;桌面窗口不做)。
         // 仅【全屏/rotatable-fullscreen 且非定制尺寸】才落到下面的等比 letterbox(原生行为,不回归)。
+        // ★以上只说桌面窗口。手机、平板的画布大小由系统决定:折叠屏开合、分屏、小窗、iPad 窗口、比 4:3 还方的内屏(逻辑屏
+        //   夹在 4:3)都会让画布比例偏离逻辑比例,一律铺满就变形(近方形内屏纵向拉长一到两成,外屏启动后展开拉长约一倍)。
+        //   所以相差 3.5% 以内才铺满,再大就等比居中,空边由 present 用画面延伸补上(canvas_letterbox_active)。
+        // ★桌面全屏也有同样的问题:32:9 的屏幕比例超过上限 2.4,铺满会横向拉长近一半,超过 10% 时同样等比居中。
         // [MoleWorld 智能分辨率]「4:3 完美模式」--ambient-fill(仅对非定制尺寸=原生 4:3 生效):强制
         // 走下面的等比 letterbox(不 free-stretch),这样窗口/全屏下 4:3 都居中不变形、露出 letterbox
         // 空白供 present 做环境补边。定制尺寸(--fill-screen)永不 ambient(它本就铺满无空白)。
+        let app_aspect = app_width as f32 / app_height as f32;
+        let screen_aspect = screen_width as f32 / screen_height as f32;
         let custom = custom_guest_size_active();
         let ambient = ambient_fill_active() && !custom;
-        // [MoleWorld iOS] iOS 是全屏设备、窗口不可拖拽:非定制尺寸时必须保持游戏原 4:3 等比(两侧 letterbox,
-        // 不能拉伸变形),所以【只有】定制尺寸(--fill-screen 已把 guest 比例算成≈屏比例)才走铺满分支。
-        #[cfg(target_os = "ios")]
-        let free_stretch = custom && !ambient;
-        #[cfg(not(target_os = "ios"))]
-        let free_stretch = ((!self.fullscreen && !Self::rotatable_fullscreen()) || custom) && !ambient;
-        if free_stretch {
+        let off = (screen_aspect / app_aspect - 1.0).abs();
+        let free_stretch = if system_sized_canvas() {
+            custom && off <= CANVAS_STRETCH_TOLERANCE
+        } else {
+            !self.fullscreen || (custom && off <= DESKTOP_STRETCH_TOLERANCE)
+        };
+        if free_stretch && !ambient {
             return (0, 0, screen_width, screen_height);
         }
 
-        let app_aspect = app_width as f32 / app_height as f32;
-        let screen_aspect = screen_width as f32 / screen_height as f32;
         let (scaled_width, scaled_height) = if app_aspect < screen_aspect {
             (
                 (screen_height as f32 * app_aspect).round() as u32,
@@ -2766,6 +3850,42 @@ impl Window {
         }
     }
 
+    /// [2026-10-29 第十一轮 R11-H-7] 安卓:游戏委托拒收了一段输入(如换头像面板拒收纯空格)后调用。
+    /// SDLInputConnection 只拿自己的 Editable 与 mCommittedText 做差量,不知道游戏没收,之后输入法删掉那段
+    /// 字会多补退格、删掉游戏里的真字。这里经 SDL_AndroidSendMessage 让 MainActivity 在 UI 线程对输入框
+    /// restartInput(),新的输入连接从空文本开始,和刚弹出键盘时一样(删已有字走 KEYCODE_DEL 按键),键盘不收起。
+    /// 其他平台没有这层差量,空操作。
+    pub fn reset_text_input_connection(&self) {
+        // 与 MainActivity.COMMAND_RESTART_INPUT 一致(SDL 的 COMMAND_USER = 0x8000 起为自定义命令)。
+        const COMMAND_RESTART_INPUT: u32 = 0x8001;
+        if !self.send_android_message(COMMAND_RESTART_INPUT, 0) {
+            log!("安卓输入法:重置输入连接的消息没发出去");
+        }
+    }
+
+    /// [2026-12-24 第二十轮] 给安卓 MainActivity 发一条自定义命令(见 MainActivity.onUnhandledMessage),返回是否发出去;
+    /// 其他平台没有接收方,直接算成功。
+    ///
+    /// 必须在宿主主栈上调用(Environment::on_parent_stack_in_coroutine)。游戏代码跑在协程自己申请的栈上,安卓运行时在从 C
+    /// 进 Java 的入口检查栈指针,在协程栈上会误判成栈溢出:命令没执行,还留下一个挂起的 StackOverflowError,SDL 下一次
+    /// 手柄检测(每 3 秒)再进 Java 时整个进程被中止。v1.0.1 安卓包点开 2~3 秒必闪退就是这样来的。断言放在所有平台上,
+    /// 哪里忘了切栈,在电脑上跑就会立刻暴露。
+    pub fn send_android_message(&self, command: u32, param: i32) -> bool {
+        assert!(self.on_main_stack);
+        #[cfg(target_os = "android")]
+        {
+            extern "C" {
+                fn SDL_AndroidSendMessage(command: u32, param: std::ffi::c_int) -> std::ffi::c_int;
+            }
+            unsafe { SDL_AndroidSendMessage(command, param) == 0 }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (command, param);
+            true
+        }
+    }
+
     pub fn on_main_stack(&self) -> bool {
         self.on_main_stack
     }
@@ -2775,35 +3895,54 @@ pub fn open_url(env: &mut Environment, url: &str) -> Result<(), String> {
     env.on_parent_stack_in_coroutine(|_, _| sdl2::url::open_url(url).map_err(|e| e.to_string()))
 }
 
+/// [2026-10-07 第十一轮 R11-H-2] 本次运行是否已经弹过错误框(桌面入口据此决定是否对 main 返回的错误补弹)。
+static ERROR_MESSAGEBOX_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [2026-10-07 第十一轮 R11-H-2] 见 ERROR_MESSAGEBOX_SHOWN。
+pub fn error_messagebox_shown() -> bool {
+    ERROR_MESSAGEBOX_SHOWN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Show an SDL messagebox for an error (typically after a panic).
 ///
 /// The window argument allows for passing in the parent window for the
 /// messagebox, which is not required but should be done if possible.
+///
+/// [2026-10-07 第十一轮 R11-P2-2 / R11-H-2] 文案改成中文,并写明请玩家把日志发回来;记下已经弹过
+/// (error_messagebox_shown),桌面入口对 main 返回的错误补弹时不重复弹。弹框本身失败只记日志,
+/// 不再 panic(以前在 panic 处理途中再 panic 会直接终止)。
 pub fn show_error_messagebox(window: Option<&Window>, error_message: &str) {
     assert!(window.is_none_or(|win| win.on_main_stack));
+    ERROR_MESSAGEBOX_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
     use sdl2::messagebox;
     let mbox = [
         messagebox::ButtonData {
             flags: messagebox::MessageBoxButtonFlag::NOTHING,
             button_id: 0,
-            text: "Open touchHLE directory",
+            text: "打开日志所在文件夹",
         },
         messagebox::ButtonData {
             flags: messagebox::MessageBoxButtonFlag::NOTHING,
             button_id: 1,
-            text: "Close",
+            text: "关闭",
         },
     ];
 
+    let log_hint = if cfg!(any(target_os = "ios", target_os = "android")) {
+        "请在「文件」App 里找到摩尔庄园HD 文件夹,把 touchHLE_log.txt(重开游戏后是 touchHLE_log.prev.txt)发给开发者。"
+    } else {
+        "请点「打开日志所在文件夹」,把里面的 touchHLE_log.txt(重开游戏后是 touchHLE_log.prev.txt)发给开发者。"
+    };
     let Ok(clicked_button) = messagebox::show_message_box(
         messagebox::MessageBoxFlag::ERROR,
         &mbox,
-        "touchHLE crashed!",
-        &format!("touchHLE crashed with the following error: {error_message}"),
+        "摩尔庄园出错了",
+        &format!("游戏遇到错误,需要退出。\n\n{error_message}\n\n{log_hint}"),
         window.map(|win| &win.window),
         None,
     ) else {
-        panic!("Failed to show message box!");
+        echo!("错误弹框显示失败;错误内容:{}", error_message);
+        return;
     };
 
     match clicked_button {
@@ -2877,4 +4016,146 @@ pub fn get_preferred_country_codes(env: &mut Environment) -> Vec<String> {
             .filter_map(|loc| loc.country)
             .collect()
     })
+}
+
+#[cfg(test)]
+mod accel_remap_tests {
+    use super::android_accel_to_ipad_body as remap;
+
+    #[test]
+    fn natural_portrait_phone_unchanged() {
+        // 自然竖屏手机在横屏窗口里旋转码是 90/270,原样(与改动前一致)。
+        assert_eq!(remap(0.3, -0.7, Some(270)), (0.3, -0.7));
+        assert_eq!(remap(0.3, -0.7, Some(90)), (0.3, -0.7));
+        assert_eq!(remap(0.3, -0.7, None), (0.3, -0.7));
+    }
+
+    #[test]
+    fn natural_landscape_tablet_rotated() {
+        // 自然横屏平板(旋转码 0/180):M(270)⁻¹·M(180)·raw = (y, -x),翻转 180° 后同一机身换算不变(照原版)。
+        assert_eq!(remap(0.3, -0.7, Some(180)), (-0.7, -0.3));
+        assert_eq!(remap(0.3, -0.7, Some(0)), (-0.7, -0.3));
+    }
+
+    #[test]
+    fn tablet_matches_phone_in_same_screen_orientation() {
+        // 同一个「屏幕坐标系里的重力」(sx, sy):手机 r=270 时 raw = M(270)⁻¹·S = (-sy, sx);
+        // 平板 r=180 时 raw = M(180)⁻¹·S = (-sx, -sy)。两者换算后应相同。
+        let (sx, sy) = (0.25_f32, 0.6_f32);
+        let phone = remap(-sy, sx, Some(270));
+        let tablet = remap(-sx, -sy, Some(180));
+        assert_eq!(phone, tablet);
+    }
+}
+
+/// [2026-10-07 第十一轮 R11-P2-3] iOS 切后台存档的后台执行时间。
+///
+/// 根因:原版在 -[iMoleVillageAppDelegate applicationWillResignActive:] 里同步 saveToLocal:(0x1009e)后才返回;
+/// touchHLE 里 SDL 的 UIKit 回调只把事件记进队列就返回,游戏的失活/进后台处理(主村存档、岛档落盘)要等运行循环
+/// 取到事件后才跑(ui_application::resign_active / did_enter_background)。没有申请后台执行时间时,iOS 在
+/// applicationDidEnterBackground 返回后很快就挂起进程,存档可能跑到一半被挂起,之后被系统杀掉 / 上滑强退就回滚,
+/// 两份主档之间被截断还会出现「钱扣了东西没到」。SDL 文档也写明 iOS 在事件送达后可能不再给任何处理时间。
+///
+/// 做法:SDL 把失活事件交给我们时(与 UIKit 真正进后台不在同一轮泵事件里)调 -[UIApplication
+/// beginBackgroundTaskWithExpirationHandler:] 开始一个后台任务;ui_application 在进后台的原版回调与岛档落盘跑完、
+/// 或只是失活又回到激活(控制中心、来电横幅)时调 [end] 结束;到期回调也结束,不会因为没结束被系统杀。
+/// 到期回调是一个静态全局块(_NSConcreteGlobalBlock),不需要额外依赖。全部在主线程调用;只在 iOS。
+#[cfg(target_os = "ios")]
+pub(crate) mod ios_save_task {
+    use std::ffi::{c_char, c_void};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+        static _NSConcreteGlobalBlock: [*const c_void; 32];
+    }
+
+    #[repr(C)]
+    struct BlockDescriptor {
+        reserved: usize,
+        size: usize,
+    }
+
+    #[repr(C)]
+    struct GlobalBlock {
+        isa: *const c_void,
+        flags: i32,
+        reserved: i32,
+        invoke: unsafe extern "C" fn(*const GlobalBlock),
+        descriptor: *const BlockDescriptor,
+    }
+    unsafe impl Sync for GlobalBlock {}
+
+    const BLOCK_IS_GLOBAL: i32 = 1 << 28;
+    static DESCRIPTOR: BlockDescriptor = BlockDescriptor {
+        reserved: 0,
+        size: std::mem::size_of::<GlobalBlock>(),
+    };
+    static EXPIRATION_HANDLER: GlobalBlock = GlobalBlock {
+        isa: std::ptr::addr_of!(_NSConcreteGlobalBlock) as *const c_void,
+        flags: BLOCK_IS_GLOBAL,
+        reserved: 0,
+        invoke: on_expire,
+        descriptor: &DESCRIPTOR,
+    };
+
+    /// 当前后台任务号;0 = UIBackgroundTaskInvalid。
+    static TASK: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe fn shared_application() -> *mut c_void {
+        let send: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        send(
+            objc_getClass(c"UIApplication".as_ptr()),
+            sel_registerName(c"sharedApplication".as_ptr()),
+        )
+    }
+
+    unsafe extern "C" fn on_expire(_block: *const GlobalBlock) {
+        end("系统给的后台时间到期");
+    }
+
+    /// 开始一个后台任务(已有就不重复开)。
+    pub(crate) fn begin() {
+        if TASK.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        let task = unsafe {
+            let app = shared_application();
+            if app.is_null() {
+                return;
+            }
+            let send: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> usize =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            send(
+                app,
+                sel_registerName(c"beginBackgroundTaskWithExpirationHandler:".as_ptr()),
+                std::ptr::addr_of!(EXPIRATION_HANDLER) as *const c_void,
+            )
+        };
+        if task != 0 {
+            TASK.store(task, Ordering::Relaxed);
+            log!("[生命周期] iOS 失活:已申请后台执行时间,原版失活/进后台存档跑完后再交还");
+        }
+    }
+
+    /// 结束后台任务(没有就什么都不做)。
+    pub(crate) fn end(reason: &str) {
+        let task = TASK.swap(0, Ordering::Relaxed);
+        if task == 0 {
+            return;
+        }
+        unsafe {
+            let app = shared_application();
+            if app.is_null() {
+                return;
+            }
+            let send: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            send(app, sel_registerName(c"endBackgroundTask:".as_ptr()), task);
+        }
+        log!("[生命周期] iOS 交还后台执行时间({})", reason);
+    }
 }

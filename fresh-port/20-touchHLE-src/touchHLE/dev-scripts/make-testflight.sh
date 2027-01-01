@@ -78,7 +78,8 @@ cp -R touchHLE_dylibs "$APP/"
 # ---- 3) 游戏打包进 MoleWorld.ipa(.app 根)----
 rm -rf _tf_game && mkdir -p _tf_game/Payload
 cp -R "$GAME_APP" "_tf_game/Payload/MoleWorld.app"
-find "_tf_game/Payload/MoleWorld.app" \( -name "*.decoded.plist" -o -name ".DS_Store" \) -delete || true
+# 本机的游戏目录里可能放着逆向数据库等文件,一起打进去玩家要多下几十兆、多占三百兆
+find "_tf_game/Payload/MoleWorld.app" \( -name "*.decoded.plist" -o -name ".DS_Store" -o -name "*.i64" -o -name "*.bak" -o -name "*.orig" -o -name "hs_err_pid*.log" \) -delete || true
 ( cd _tf_game && zip -r -X -0 -q "$TOUCHHLE_DIR/$APP/MoleWorld.ipa" Payload )
 rm -rf _tf_game
 
@@ -155,8 +156,27 @@ cat > "$APP/Info.plist" <<PLIST
 	<key>LSRequiresIPhoneOS</key>          <true/>
 	<key>MinimumOSVersion</key>            <string>15.0</string>
 	<key>UIRequiresFullScreen</key>        <true/>
+	<!-- 不写这个键,iOS 17 起等于 true:鼠标、触控板的点击不再当手指送来,位置会错 -->
+	<key>UIApplicationSupportsIndirectInputEvents</key> <false/>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key> <false/>
+		<key>UISceneConfigurations</key>
+		<dict>
+			<key>UIWindowSceneSessionRoleApplication</key>
+			<array>
+				<dict>
+					<key>UISceneConfigurationName</key> <string>SDLSceneConfiguration</string>
+					<key>UISceneDelegateClassName</key> <string>SDLUIKitSceneDelegate</string>
+				</dict>
+			</array>
+		</dict>
+	</dict>
+	<key>UIStatusBarHidden</key>           <true/>
 	<key>UIFileSharingEnabled</key>        <true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key> <true/>
+	<key>NSMotionUsageDescription</key> <string>在「左左右右」小游戏中感应设备倾斜，控制角色方向。</string>
+	<key>NSPhotoLibraryAddUsageDescription</key> <string>把你在游戏里拍的照片存进相册</string>
 	<key>LSApplicationCategoryType</key>   <string>public.app-category.games</string>
 	<key>ITSAppUsesNonExemptEncryption</key> <false/>
 	<key>UIRequiredDeviceCapabilities</key> <array><string>arm64</string></array>
@@ -214,16 +234,40 @@ SDK_DECL="$(vtool -show-build-version "$APP/$APPNAME" 2>/dev/null | sed -nE 's/^
 SDK_MAJOR="${SDK_DECL%%.*}"
 if [ -z "$SDK_DECL" ]; then
 	echo "✗ 读不出 LC_BUILD_VERSION,拒绝出包"; exit 1
-elif [ "$SDK_MAJOR" -ge 27 ]; then
-	echo "  sdk 声明 $SDK_DECL >= 27(iOS 27 会 UIScene trap)→ 降到 26.5"
+elif [ "$SDK_MAJOR" -ge 27 ] && [ "$(strings "$APP/$APPNAME" | grep -c "SDLUIKitSceneDelegate")" = "0" ]; then
+	# (不用 grep -q:它提前退出会让 strings 收到 SIGPIPE,set -o pipefail 下整条管道判失败,误判成「没有场景代理」)
+	echo "  sdk 声明 $SDK_DECL >= 27 但二进制里没有 SDLUIKitSceneDelegate(iOS 27 会 UIScene trap)→ 降到 26.5"
 	vtool -set-build-version 2 15.0 26.5 -replace -output "$APP/$APPNAME.patched" "$APP/$APPNAME" >/dev/null 2>&1 \
 	  && mv "$APP/$APPNAME.patched" "$APP/$APPNAME" && chmod +x "$APP/$APPNAME" \
 	  || { echo "✗ vtool 降 SDK 失败"; exit 1; }
+elif [ "$SDK_MAJOR" -ge 27 ]; then
+	# [2026-10-24 iPhone Duo] SDL 已补场景生命周期(main d26f78a,SDLUIKitSceneDelegate + Info.plist 场景清单),iOS 27.1
+	# 模拟器实测 27.1 SDK 编译的包正常启动。保留 27.x:只有 iOS 27.1 SDK 编译的 app 在 iPhone Duo 上才全屏贴边,
+	# 降回 26.5 会让 Duo 进兼容模式(外屏 mini 比例一侧黑边、内屏居中四周留白)。
+	echo "  sdk 声明 $SDK_DECL(已含场景生命周期,保留,iPhone Duo 全屏需要 27.1 SDK)"
 elif [ "$SDK_MAJOR" -lt 26 ]; then
 	echo "✗ sdk 声明 $SDK_DECL < 26,App Store Connect 会以 90725 拒收。"
 	echo "  请用正式版 Xcode 26.x 重新编译(DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer)。"; exit 1
 fi
 echo "✓ LC_BUILD_VERSION:$(vtool -show-build-version "$APP/$APPNAME" 2>/dev/null | sed -nE 's/^ *(minos|sdk) /\1=/p' | tr '\n' ' ')"
+
+# ---- 6.6) 按构建号存档主程序(符号化崩溃用)----
+# TestFlight 崩溃日志只有地址;要还原成函数名,必须拿到 UUID 完全一致的那份二进制。事后按旧提交重编,UUID 和大小
+# 都对不上(2026-10-28 一次 iPad 崩溃因此无法符号化)。所以每次打包都把最终要签名的主程序(LC_BUILD_VERSION
+# 已校准,与包里的 UUID 一致,带符号表)连同 UUID、提交号存到 $SYMBOLS_DIR/<构建号>/。目录在仓库外,不进 git。
+# 用法:atos -arch arm64 -o $SYMBOLS_DIR/<构建号>/MoleWorldHD -l <崩溃日志里的加载地址> <地址...>
+SYMBOLS_DIR="${SYMBOLS_DIR:-$HOME/MoleWorldHD-TestFlight-symbols}"
+SYM_OUT="$SYMBOLS_DIR/$BUILD"
+mkdir -p "$SYM_OUT"
+cp "$APP/$APPNAME" "$SYM_OUT/$APPNAME"
+{
+	echo "build=$BUILD"
+	echo "uuid=$(dwarfdump --uuid "$APP/$APPNAME" | awk '{print $2}' | head -1)"
+	echo "commit=$(git -C "$TOUCHHLE_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
+	echo "dirty=$(git -C "$TOUCHHLE_DIR" status --porcelain -- src vendor 2>/dev/null | wc -l | tr -d ' ')"
+	echo "date=$(date '+%Y-%m-%d %H:%M:%S')"
+} > "$SYM_OUT/build-info.txt"
+echo "✓ 主程序已存档:$SYM_OUT($(sed -n 's/^uuid=//p' "$SYM_OUT/build-info.txt"))"
 
 # ---- 7) 嵌 profile + 发布签名 ----
 cp "$PROFILE" "$APP/embedded.mobileprovision"

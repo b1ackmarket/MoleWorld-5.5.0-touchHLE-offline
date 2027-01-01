@@ -46,26 +46,17 @@ pub(super) struct DictionaryHostObject {
     /// hash-map, which is not ideally efficient. :)
     /// The keys are the hash values, the values are a list of key-value pairs
     /// where the keys have the same hash value.
-    pub(super) map: HashMap<Hash, Vec<(id, id)>>,
+    /// [2026-10-08 第十三轮] 用固定种子的 FxBuildHasher,不用标准库带随机种子的 RandomState。
+    /// 真机 CFDictionary 对同一串插入/删除遍历顺序是固定的,游戏有按遍历顺序取值的写法:好友页自己卡片的「最新成就」徽章
+    /// (-[FriendVillageUnit getlatestAchievementID:]@0x10f1e4 遍历 achieveAlreadyUnlock 取解锁时间最大者,同一秒解锁的
+    /// 多个成就谁最后被遍历到就是谁)以前每次启动都不一样(同一档一次 VIP 2、一次 VIP 4);用 allKeys/快速枚举出的列表
+    /// 也会每次启动换顺序。RandomState 连同一次运行里内容相同的两个实例都可能顺序不同。换成固定哈希后,同样的操作序列
+    /// 遍历顺序恒定;查找性能不变。
+    pub(super) map: HashMap<Hash, Vec<(id, id)>, rustc_hash::FxBuildHasher>,
     pub(super) count: NSUInteger,
 }
 impl HostObject for DictionaryHostObject {}
 
-/// [MoleWorld iOS · 诊断] **纯读**:若 `obj` 是 host 实现的 NSDictionary/NSMutableDictionary,
-/// 返回它当前的 count;否则 None。
-///
-/// 关键:它【不发任何 ObjC 消息】——因此可以安全地在 `mole_cheats::intercept` 的【放行路径】
-/// (return false)里调用。用 `msg![env; obj count]` 会执行 guest 代码、冲掉待派发调用的参数
-/// 寄存器(踩过:主村整屏纯绿),而这个函数只做一次 host 侧 downcast 读取。
-// 目前唯一调用方是 mole_cheats 里只在 iOS 编译的「返回主村空村」修复块,桌面构建会报未使用。
-#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
-pub fn host_dict_count(env: &Environment, obj: id) -> Option<NSUInteger> {
-    env.objc
-        .get_host_object(obj)?
-        .as_any()
-        .downcast_ref::<DictionaryHostObject>()
-        .map(|d| d.count)
-}
 impl DictionaryHostObject {
     pub(super) fn lookup(&self, env: &mut Environment, key: id) -> id {
         let hash: Hash = msg![env; key hash];
@@ -98,6 +89,9 @@ impl DictionaryHostObject {
             if candidate_key == key || msg![env; candidate_key isEqual:key] {
                 release(env, *existing_value);
                 *existing_value = value;
+                // [2026-12-24 第二十轮] 键沿用原来那个,上面给新键加的那次引用要还掉:图集每重载一遍,同名的帧名就漏一批;
+                // NSSet 也走这里,重复添加时漏的是对象本身。
+                release(env, key);
                 return;
             }
         }

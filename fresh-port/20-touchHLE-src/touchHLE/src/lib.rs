@@ -46,10 +46,12 @@ mod mach_o;
 mod matrix;
 mod mem;
 mod mole_activity;
+mod mole_anim;
 mod mole_cheats;
 mod mole_dev;
 mod mole_diag;
 mod mole_framecheck;
+mod mole_host;
 mod mole_items;
 pub mod mole_perf;
 pub mod fxhash;
@@ -59,6 +61,7 @@ pub mod fxhash;
 pub mod mole_jitprobe;
 pub mod mole_watchdog;
 mod mole_menu;
+mod mole_reflow;
 mod mole_savebak;
 mod mole_sysinfo;
 mod mole_uid;
@@ -120,7 +123,17 @@ pub extern "C" fn SDL_main(
             // 全面屏铺满、不拉伸;以前安卓不传,宽屏手机两侧各留一条大黑边。4:3 平板算出来仍是 1024x768,与原来一样。
             String::from("--fill-screen"),
         ],
-        None => vec![String::new()],
+        // [2026-10-07 第十一轮 R11-H-4] 复制失败且没有旧拷贝:以前参数留空 → main 进英文应用选择器「No apps were found」,
+        //   玩家看不到真正原因。现在弹中文说明(需要多少空间、失败原因)后退出。
+        None => {
+            let reason = BUNDLED_COPY_ERROR
+                .lock()
+                .ok()
+                .and_then(|e| e.clone())
+                .unwrap_or_else(|| "未知原因".to_string());
+            window::show_error_messagebox(None, &reason);
+            return 0;
+        }
     };
     match main(args.into_iter()) {
         Ok(_) => echo!("touchHLE finished"),
@@ -137,9 +150,13 @@ pub extern "C" fn SDL_main(
 ///   版本串(用户版本 + CI 注入的提交短 hash + git describe)。戳与本构建一致才复用;缺戳(旧版本复制的)或不一致
 ///   (换了 APK)就重新复制。启动时只读几十字节的戳,不用每次都把几百 MB 的 asset 读一遍来比大小。
 ///   已知限制:本地同一提交反复出包时戳不变,不会重复复制(需要时删掉戳文件或清应用数据)。
+/// [2026-10-07 第十一轮 R11-H-4] 内置游戏包复制失败的中文原因(给玩家看的),SDL_main 在没有可用拷贝时弹出来。
+#[cfg(target_os = "android")]
+static BUNDLED_COPY_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 #[cfg(target_os = "android")]
 fn ensure_bundled_moleworld() -> Option<String> {
-    use std::io::{Read, Write};
+    use std::io::{Seek, SeekFrom, Write};
     let apps_dir = paths::user_data_base_path().join(paths::APPS_DIR);
     let target = apps_dir.join("MoleWorld.ipa");
     // 戳文件和下面的临时文件扩展名都不是 .ipa/.app,应用选择器(app_picker.rs enumerate_apps)会跳过它们。
@@ -167,34 +184,51 @@ fn ensure_bundled_moleworld() -> Option<String> {
         echo!("[MoleWorld] 创建目录 {:?} 失败: {:?}", apps_dir, e);
         return fallback();
     }
-    // 从 APK assets 读取内置的 MoleWorld.ipa(经 SDL2 的 Android assets 封装)。
-    let mut data = Vec::new();
-    match paths::ResourceFile::open("MoleWorld.ipa") {
-        Ok(mut rf) => {
-            if let Err(e) = rf.get().read_to_end(&mut data) {
-                echo!("[MoleWorld] 读取内置 MoleWorld.ipa 失败: {:?}", e);
-                return fallback();
-            }
+    // [2026-10-07 第十一轮 R11-H-4] 失败原因记下来:没有旧拷贝时 SDL_main 用中文弹框告诉玩家,而不是进英文应用选择器。
+    let note_failure = |what: String, size: Option<u64>| {
+        let need = size
+            .map(|n| format!("约 {} MB", n.div_ceil(1024 * 1024) + 50))
+            .unwrap_or_else(|| "几百 MB".to_string());
+        if let Ok(mut slot) = BUNDLED_COPY_ERROR.lock() {
+            *slot = Some(format!(
+                "第一次打开游戏(或更新后)需要把内置的游戏包复制到手机存储里,但复制失败了:{what}\n\n\
+                 请确认手机至少还有{need}可用空间,然后重新打开游戏。"
+            ));
         }
+    };
+    // 从 APK assets 读取内置的 MoleWorld.ipa(经 SDL2 的 Android assets 封装)。
+    // [2026-10-07 第十一轮 R11-H-4] 改成流式复制(std::io::copy),不再 read_to_end 把整份一百多 MB 读进内存。
+    let mut rf = match paths::ResourceFile::open("MoleWorld.ipa") {
+        Ok(rf) => rf,
         Err(e) => {
             echo!("[MoleWorld] 打开内置 MoleWorld.ipa(APK asset)失败: {}", e);
+            note_failure(format!("打不开安装包里的游戏包({e})"), None);
             return fallback();
         }
+    };
+    let size = rf.get().seek(SeekFrom::End(0)).ok();
+    if let Err(e) = rf.get().seek(SeekFrom::Start(0)) {
+        echo!("[MoleWorld] 读取内置 MoleWorld.ipa 失败: {:?}", e);
+        note_failure(format!("读取安装包里的游戏包出错({e})"), size);
+        return fallback();
     }
     // 先写同目录的临时文件并落盘,再 rename 原子替换:中途被杀或空间不足,都不会留下半截的 MoleWorld.ipa。
     let tmp = apps_dir.join("MoleWorld.ipa.tmp");
     let written = std::fs::File::create(&tmp).and_then(|mut f| {
-        f.write_all(&data)?;
+        std::io::copy(rf.get(), &mut f)?;
+        f.flush()?;
         f.sync_all()
     });
     if let Err(e) = written {
         echo!("[MoleWorld] 写入 {:?} 失败: {:?}", tmp, e);
         let _ = std::fs::remove_file(&tmp);
+        note_failure(format!("写入手机存储出错({e})"), size);
         return fallback();
     }
     if let Err(e) = std::fs::rename(&tmp, &target) {
         echo!("[MoleWorld] 替换 {:?} 失败: {:?}", target, e);
         let _ = std::fs::remove_file(&tmp);
+        note_failure(format!("替换游戏包出错({e})"), size);
         return fallback();
     }
     // 戳最后写:替换成功后才记下本构建。戳写失败只会让下次启动再复制一遍,不会误用旧包。
@@ -209,7 +243,7 @@ fn ensure_bundled_moleworld() -> Option<String> {
         "[MoleWorld] 已{}内置游戏到 {:?}({} 字节)",
         if have_old { "更新" } else { "复制" },
         target,
-        data.len()
+        size.unwrap_or(0)
     );
     Some(target.to_string_lossy().into_owned())
 }
@@ -225,12 +259,6 @@ fn ensure_bundled_moleworld() -> Option<String> {
 /// paths.rs get_macos_bundled_resources_path iOS arm).
 #[cfg(target_os = "ios")]
 pub fn ios_entry() {
-    // [离线弹框修复 2026-10-05] v0.0.8 起 UIAlertView 改为"真弹框",默认需玩家手动点击才
-    // dismiss。离线单机游玩时,游戏连弹多个「无法连接网络」框,把标题画面挡在加载前,表现为
-    // "卡主界面、要点屏幕才能继续"。恢复 v0.0.7 的无打扰行为:所有弹框 show 后约 1 帧自动按
-    // 索引 0 关闭(即 auto_dismiss_mode 的 MOLE_ALERT_AUTODISMISS=1)。若想改回手动确认,
-    // 删掉下面这一行重编即可。
-    std::env::set_var("MOLE_ALERT_AUTODISMISS", "1");
     std::panic::set_hook(Box::new(|info| {
         let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
             s
@@ -325,7 +353,11 @@ unsafe extern "system" fn native_exception_filter(
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(crate::paths::user_data_base_path().join("touchHLE_log.txt"))
+        .open(
+            crate::log::log_file_path()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| crate::paths::user_data_base_path().join("touchHLE_log.txt")),
+        )
     {
         // [2026-09-16] B-08 文案里的定位标记要与日志里实际输出的一致:早期的 [marker] 已被
         // mole_sysinfo::milestone 输出的 [足迹] 取代,并补上 environment.rs 加载主程序前后的 [boot]。
@@ -378,6 +410,19 @@ fn install_sighup_handler() {
             );
         }
     }
+}
+
+/// [2026-10-07 第十一轮 R11-H-2] 命令行是否允许错误弹框(--no-error-popup 关掉;无头测试脚本都带它)。
+static POPUP_ERRORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// [2026-10-07 第十一轮 R11-H-2] 桌面入口(bin.rs)在 main 返回错误后调用:本次还没弹过错误框、命令行也没关弹框时,
+/// 用中文错误框告诉玩家。Windows 发行版是图形程序,没有控制台,以前建窗之前的错误(找不到游戏包、选项错误等)
+/// 只写进看不见的 stderr,玩家双击后什么都没发生。
+pub fn report_startup_error(error: &str) {
+    if !POPUP_ERRORS.load(std::sync::atomic::Ordering::Relaxed) || window::error_messagebox_shown() {
+        return;
+    }
+    window::show_error_messagebox(None, error);
 }
 
 pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
@@ -478,6 +523,42 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
         }
     }
 
+    POPUP_ERRORS.store(options.popup_errors, std::sync::atomic::Ordering::Relaxed);
+
+    // [2026-10-07 第十一轮 R11-H-2] Windows、Linux 发行版把日志和存档写在游戏所在文件夹(user_data_base_path 为「.」)。
+    // 解压到只读位置时存档根本写不进去,继续跑只会在第一次存档时出错,先给中文说明再退出。
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let dir = paths::user_data_base_path();
+        let probe = dir.join(".touchhle_write_test");
+        let writable = std::fs::write(&probe, b"ok").is_ok();
+        let _ = std::fs::remove_file(&probe);
+        if !writable {
+            return Err(format!(
+                "游戏所在的文件夹({})不能写入,存档也存不进去。请把整个游戏文件夹解压或移动到桌面等可以写入的位置后再运行。",
+                std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.to_path_buf()).display()
+            ));
+        }
+        // [2026-12-24 第二十轮] 在压缩软件里直接双击,整包会解到系统临时文件夹里运行,存档也写在那里,关掉压缩软件就一起删了。
+        // 已经有存档的不拦,免得取不出来。
+        #[cfg(windows)]
+        if let (Ok(here), Ok(temp)) = (
+            std::fs::canonicalize(&dir),
+            std::fs::canonicalize(std::env::temp_dir()),
+        ) {
+            // 有人把临时文件夹设成整块盘(如 D:\),那样盘上哪里都算临时文件夹,不能拦。
+            if temp.parent().is_some()
+                && here.starts_with(&temp)
+                && !dir.join(paths::SANDBOX_DIR).exists()
+            {
+                return Err(
+                    "游戏是在压缩包里直接打开的,存档会跟着临时文件一起被删掉。请先把压缩包解压到桌面或 D 盘,再打开里面的游戏。"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
     if options.dumping_options.symbols {
         let mut file = std::fs::File::create(&options.dumping_file).map_err(|e| e.to_string())?;
         dyld::Dyld::dump_host_symbols(&mut file).unwrap();
@@ -516,6 +597,9 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
 
     let bundle_data = fs::BundleData::open_any(&bundle_path)
         .map_err(|e| format!("Could not open app bundle: {e}"))?;
+    // [2026-10-05] 联机模式的存档沙盒单独放(paths::sandbox_dir):建文件系统时就要知道是不是联机,
+    // 而应用专属选项要等读出 bundle id 才应用,所以先登记命令行,选项文件由 Fs::new 按 bundle id 自己读。
+    paths::note_cmdline_options(&option_args);
     let (bundle, fs) = match bundle::Bundle::new_bundle_and_fs_from_host_path(
         bundle_data,
         /* read_only_mode: */ false,
@@ -648,6 +732,14 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
         assert!(parse_result == Ok(true));
     }
 
+    if options.network_access != paths::online_sandbox() {
+        log!(
+            "Warning: 联网选项({})与建文件系统时判定的存档沙盒({})不一致",
+            options.network_access,
+            if paths::online_sandbox() { "联机" } else { "单机" }
+        );
+    }
+
     // [2026-09-16] A1-03 选项文件和命令行都应用完了才初始化运行时 log_dbg! 模块表:--log-modules 可能写在
     // touchHLE_options.txt 里(安卓 / iOS 只有这个入口),更早初始化会漏掉它。
     crate::log::init_dbg_modules(&options.log_modules);
@@ -683,6 +775,8 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
     // Environment::new 只装载、链接二进制并准备主线程协程,guest 代码(静态初始化器 → _start → UIApplicationMain → 读档)
     // 要等下面 run() 恢复协程才开始执行,所以这里是确定早于读档的最早时机。字节不是破解版时函数什么都不做。
     crate::mole_cheats::restore_cracked_vipgold(&mut env);
+    // [2026-12-24] 桥/台阶离线完工后贴图不更新:同样要早于读档。
+    crate::mole_cheats::patch_bridge_finish_texture(&mut env);
     // [2026-10-04 第八轮 R8-D1] 主档坏档自检:同样必须早于读档。坏的那份用上一代备份换回(见 mole_savebak)。
     crate::mole_savebak::startup_check(&mut env);
     env.run();

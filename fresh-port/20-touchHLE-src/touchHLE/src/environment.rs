@@ -100,6 +100,9 @@ pub struct Environment {
     pub startup_time: Instant,
     pub bundle: NullableBox<bundle::Bundle>,
     pub fs: NullableBox<fs::Fs>,
+    pub(crate) divine: crate::mole_items::divine::Journal,
+    pub(crate) settlement: crate::mole_activity::settlement::Journal,
+    pub(crate) haiwang: crate::mole_activity::haiwang::Journal,
     /// The window is only absent when running in headless mode.
     pub window: Option<Box<window::Window>>,
     pub openal_manager: NullableBox<OpenALManager>,
@@ -414,7 +417,8 @@ impl Environment {
             )))
         };
 
-        let mut mem = mem::Mem::new();
+        // [2026-10-07 第十一轮 R11-P2-1] 地址空间保留失败作为普通错误返回(中文说明),不再 panic。
+        let mut mem = mem::Mem::try_new()?;
 
         let is_spore = bundle.bundle_identifier().starts_with("com.ea.spore");
         let is_critter_crunch = bundle
@@ -713,6 +717,9 @@ impl Environment {
         let mut env = Environment {
             startup_time,
             bundle: NullableBox::new(bundle),
+            divine: Default::default(),
+            settlement: Default::default(),
+            haiwang: Default::default(),
             fs: NullableBox::new(fs),
             window,
             openal_manager: NullableBox::new(OpenALManager::new()?),
@@ -845,6 +852,9 @@ impl Environment {
         let mut env = Environment {
             startup_time,
             bundle: NullableBox::new(bundle),
+            divine: Default::default(),
+            settlement: Default::default(),
+            haiwang: Default::default(),
             fs: NullableBox::new(fs),
             window,
             openal_manager: NullableBox::new(OpenALManager::new()?),
@@ -904,6 +914,9 @@ impl Environment {
         Self {
             startup_time: Instant::now(),
             bundle: NullableBox::null(),
+            divine: Default::default(),
+            settlement: Default::default(),
+            haiwang: Default::default(),
             fs: NullableBox::null(),
             window: None,
             openal_manager: NullableBox::null(),
@@ -1386,7 +1399,8 @@ impl Environment {
         #[cfg(target_os = "ios")]
         {
             use std::os::unix::io::AsRawFd;
-            crate::mole_watchdog::start(crate::log::get_log_file().as_raw_fd());
+            // [2026-10-07 第十一轮] 日志文件可能打不开(get_log_file 返回 None),这时看门狗写 stderr(fd 2)。
+            crate::mole_watchdog::start(crate::log::get_log_file().map_or(2, |f| f.as_raw_fd()));
         }
         let mut curr_host_context = self.threads[0].host_context.take().unwrap();
         let panic_cell = self.panic_cell.clone();
@@ -1651,6 +1665,46 @@ impl Environment {
         self.yield_thread(ThreadBlock::WaitingForDebugger(reason));
     }
 
+    /// 宿主函数执行完后,下一条要跑的是不是桩里紧跟在 SVC 后面的那条 `bx lr`。
+    ///
+    /// 是的话由 [Self::handle_cpu_state] 直接跳回 LR,效果与让 CPU 执行它完全一样。这样下次进
+    /// CPU 后端就从返回地址开始,不必先为这一条指令多查一次代码块、多走一趟分发器。宿主函数
+    /// 自己改过 PC(`longjmp`)时 PC 对不上,照旧;单步执行(`remaining_ticks` 为空)时也照旧,
+    /// 调试器仍然停得到这条指令上。
+    ///
+    /// x86_64 的即时编译也照旧:那边有返回栈,桩里的 `bx lr` 和它的返回地址都能直接命中,抢先跳回去反而
+    /// 每次都要查代码块表。
+    #[inline(always)]
+    fn is_at_stub_ret(&self, svc_pc: u32) -> bool {
+        if cfg!(all(target_arch = "x86_64", not(feature = "cpu_interpreter"))) {
+            return false;
+        }
+        let next_instruction: mem::ConstPtr<u32> = mem::Ptr::from_bits(svc_pc + 4);
+        self.remaining_ticks.is_some()
+            && self.cpu.regs()[cpu::Cpu::PC] == next_instruction.to_bits()
+            && self.mem.read(next_instruction) == dyld::encode_a32_ret()
+    }
+
+    /// 从解释器的普通 SVC 桩进入时，调用方的返回地址还在 LR。只在下一条确实是
+    /// bx lr 时才允许直接跳到游戏方法。禁止调试单步、清栈和 4 字节桩。
+    #[inline]
+    pub(crate) fn can_tail_dispatch(&self) -> bool {
+        if !cfg!(feature = "cpu_interpreter")
+            || self.gdb_server.is_some()
+            || self.remaining_ticks.is_none()
+            || self.options.zero_stack_after_guest_to_host_call.is_some()
+        {
+            return false;
+        }
+        let pc = self.cpu.regs()[cpu::Cpu::PC];
+        let Some(svc_pc) = pc.checked_sub(4) else {
+            return false;
+        };
+        let insn: u32 = self.mem.read(mem::ConstPtr::<u32>::from_bits(svc_pc));
+        (insn & (0xff00_0000 | dyld::Dyld::SVC_LAZY_LINK_RET_FLAG)) == 0xef00_0000
+            && self.is_at_stub_ret(svc_pc)
+    }
+
     #[inline(always)]
     /// Respond to the new CPU state (do nothing, execute an SVC or enter
     /// debugging) and decide what to do next.
@@ -1690,7 +1744,9 @@ impl Environment {
                             }
                             // On entry_size 4 return here since there's
                             // no space to add a ret after the svc call
-                            if svc & dyld::Dyld::SVC_LAZY_LINK_RET_FLAG != 0 {
+                            if svc & dyld::Dyld::SVC_LAZY_LINK_RET_FLAG != 0
+                                || self.is_at_stub_ret(svc_pc)
+                            {
                                 let lr = self.cpu.regs()[cpu::Cpu::LR];
                                 self.cpu.branch(GuestFunction::from_addr_with_thumb_bit(lr));
                             }
@@ -1746,12 +1802,22 @@ impl Environment {
                     }
                 }
             }
-            // [MoleWorld] 死循环看门狗:进岛卡死时(guest 死循环、drawScene 帧停)在此 dump
-            // PC/回溯。仅 ENABLE_NEWSCENE_ISLAND 开时生效,常态零开销。
-            crate::mole_cheats::watchdog_check(self);
-            crate::mole_watchdog::note_host_progress();
-            self.yield_thread(ThreadBlock::NotBlocked);
+            self.end_time_slice();
         }
+    }
+
+    /// 时间片用完:跑一次看门狗,再把线程让出去。
+    ///
+    /// 单独放进不内联的冷函数:看门狗里有三个线程局部变量,跟着它一起内联进 [Self::run_inner]
+    /// 以后,编译器会把取它们地址的三次调用提到函数入口,每次宿主调客体都要白付一遍。
+    #[cold]
+    #[inline(never)]
+    fn end_time_slice(&mut self) {
+        // [MoleWorld] 死循环看门狗:进岛卡死时(guest 死循环、drawScene 帧停)在此 dump
+        // PC/回溯。仅 ENABLE_NEWSCENE_ISLAND 开时生效,常态零开销。
+        crate::mole_cheats::watchdog_check(self);
+        crate::mole_watchdog::note_host_progress();
+        self.yield_thread(ThreadBlock::NotBlocked);
     }
 
     /// Yield the current thread, suspending execution and handing control back
@@ -2076,6 +2142,9 @@ impl Environment {
     /// functions need to be run on the main stack. Unfortunately, there's no
     /// documentation of which functions need to be called with this, so we
     /// have to check ourselves.
+    ///
+    /// [2026-12-24 第二十轮] 凡是会从 C 进 Java 的都要在这里面调。安卓上读写 SDL 提示和环境变量
+    /// (SDL_GetHint / SDL_SetHint / SDL_getenv)每次也会进一次 Java,同样算在内。不能嵌套调用。
     pub fn on_parent_stack_in_coroutine<F, R>(&mut self, f: F) -> R
     where
         F: FnOnce(&mut window::Window, &mut options::Options) -> R + Send,

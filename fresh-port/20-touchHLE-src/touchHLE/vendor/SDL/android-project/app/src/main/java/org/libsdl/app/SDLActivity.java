@@ -600,7 +600,16 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
 
             // Wait for "SDLThread" thread to end
             try {
-                SDLActivity.mSDLThread.join();
+                // [MoleWorld] While a message box is open the SDL thread waits in messageboxShowMessageBox() for this thread to
+                // close it, so a plain join() would deadlock. Keep waking it up (selection -1: closed by the system).
+                final Thread sdlThread = SDLActivity.mSDLThread;
+                while (sdlThread.isAlive()) {
+                    synchronized (messageboxSelection) {
+                        messageboxSelection[0] = -1;
+                        messageboxSelection.notifyAll();
+                    }
+                    sdlThread.join(100);
+                }
             } catch(Exception e) {
                 Log.v(TAG, "Problem stopping SDLThread: " + e);
             }
@@ -665,7 +674,14 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
             keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
             keyCode == KeyEvent.KEYCODE_CAMERA ||
             keyCode == KeyEvent.KEYCODE_ZOOM_IN || /* API 11 */
-            keyCode == KeyEvent.KEYCODE_ZOOM_OUT /* API 11 */
+            keyCode == KeyEvent.KEYCODE_ZOOM_OUT || /* API 11 */
+            // [MoleWorld] 耳机线控:游戏用不到,交还系统转给正在放歌的应用,否则玩着游戏按线控暂停、切歌没反应
+            keyCode == KeyEvent.KEYCODE_HEADSETHOOK ||
+            keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
+            keyCode == KeyEvent.KEYCODE_MEDIA_PLAY ||
+            keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE ||
+            keyCode == KeyEvent.KEYCODE_MEDIA_NEXT ||
+            keyCode == KeyEvent.KEYCODE_MEDIA_PREVIOUS
             ) {
             return false;
         }
@@ -674,6 +690,10 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
 
     /* Transition to next state */
     public static void handleNativeState() {
+        handleNativeState(false);
+    }
+
+    private static void handleNativeState(boolean focusWaitOver) {
 
         if (mNextNativeState == mCurrentNativeState) {
             // Already in same state, discard.
@@ -701,7 +721,10 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
 
         // Try a transition to resumed state
         if (mNextNativeState == NativeState.RESUMED) {
-            if (mSurface.mIsSurfaceReady && mHasFocus && mIsResumedCalled) {
+            // [MoleWorld] 分屏、小窗,或者全屏玩着、上面浮着聊天小窗时,焦点常在另一个应用上:游戏已经启动过,看得见、画布也就绪,
+            // 等半秒还没有焦点就接着跑,不用玩家点一下(安卓 7 起失去焦点本来也不暂停);第一次启动照旧等焦点。不能像上游 SDL3 那样
+            // 一点都不等:平时焦点只比画布晚几十毫秒,抢在它前面恢复时系统不理弹键盘的请求,打字途中切出去再回来就没有键盘了。
+            if (mSurface.mIsSurfaceReady && mIsResumedCalled && (mHasFocus || focusWaitOver)) {
                 if (mSDLThread == null) {
                     // This is the entry point to the C app.
                     // Start up the C app thread and enable sensor input for the first time
@@ -718,6 +741,13 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
                 mSurface.handleResume();
 
                 mCurrentNativeState = mNextNativeState;
+            } else if (mSurface.mIsSurfaceReady && mIsResumedCalled && mHasMultiWindow && mSDLThread != null) {
+                mSurface.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        handleNativeState(mSDLThread != null);
+                    }
+                }, 500);
             }
         }
     }
@@ -1901,6 +1931,9 @@ class DummyEdit extends View implements View.OnKeyListener {
         super(context);
         setFocusableInTouchMode(true);
         setFocusable(true);
+        if (Build.VERSION.SDK_INT >= 26 /* Android 8.0 (O) */) {
+            setDefaultFocusHighlightEnabled(false); // [MoleWorld] 理由见 SDLSurface
+        }
         setOnKeyListener(this);
     }
 
@@ -2002,6 +2035,12 @@ class SDLInputConnection extends BaseInputConnection {
 
     @Override
     public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+        // [MoleWorld] 改名框一打开就带着旧名字,输入法手里这份文本却是空的。安卓自带键盘一类在空文本上按退格,走的是这里
+        // 而不是退格键,照原样处理什么也不会发生,旧名字删不掉。手里是空的时候替它按一次退格。
+        if (beforeLength > 0 && getEditable().length() == 0) {
+            nativeGenerateScancodeForUnichar('\b');
+            return true;
+        }
         if (!super.deleteSurroundingText(beforeLength, afterLength)) {
             return false;
         }

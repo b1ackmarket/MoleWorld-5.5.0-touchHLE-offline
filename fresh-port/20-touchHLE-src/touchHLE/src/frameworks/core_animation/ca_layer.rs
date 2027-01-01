@@ -15,7 +15,9 @@ use crate::frameworks::core_graphics::cg_bitmap_context::{
     CGBitmapContextCreate, CGBitmapContextGetHeight, CGBitmapContextGetWidth,
 };
 use crate::frameworks::core_graphics::cg_color::{CGColorHostObject, CGColorRef};
-use crate::frameworks::core_graphics::cg_color_space::CGColorSpaceCreateDeviceRGB;
+use crate::frameworks::core_graphics::cg_color_space::{
+    CGColorSpaceCreateDeviceRGB, CGColorSpaceRelease,
+};
 use crate::frameworks::core_graphics::cg_context::{
     CGContextClearRect, CGContextRef, CGContextRelease, CGContextTranslateCTM,
 };
@@ -35,8 +37,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Clone)]
 pub(super) struct CALayerHostObject {
     /// Possibly nil, usually a UIView. This is a weak reference.
-    /// pub(super):ca_eagl_layer 的 find_fullscreen_eagl_layer 需要用它反查 layer 背后的
-    /// UIView,以判断某个小浮层(如输入框)当前是否正在被编辑(见那里的"跳过未聚焦小浮层")。
+    /// ca_eagl_layer 要用它反查图层背后的视图,判断小浮层(如输入框)是否正在输入。
     pub(super) delegate: id,
     /// Sublayers in back-to-front order. These are strong references.
     pub(super) sublayers: Vec<id>,
@@ -71,6 +72,11 @@ pub(super) struct CALayerHostObject {
 impl HostObject for CALayerHostObject {}
 
 impl CALayerHostObject {
+    /// [2026-10-06 第十轮 R10-A2] 只读取上级图层(合成器判断快路径浮层有没有变化时要沿上级链看)。
+    pub(super) fn superlayer(&self) -> id {
+        self.superlayer
+    }
+
     /// Internal helper method: generate a transformation matrix to transform
     /// from the superlayer's co-ordinate space (the space that the layer's
     /// position is specified in) to the layer's internal co-ordinate space
@@ -154,6 +160,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         contents,
         superlayer,
         cg_context,
+        gles_texture,
         ref mut sublayers,
         ..
     } = env.objc.borrow_mut(this);
@@ -169,6 +176,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     if let Some(cg_context) = cg_context {
         CGContextRelease(env, cg_context);
+    }
+
+    if let Some(texture) = gles_texture {
+        let composition = &mut env.framework_state.core_animation.composition;
+        composition.dead_textures.push(texture);
     }
 
     assert!(superlayer == nil);
@@ -477,6 +489,7 @@ pub const CLASSES: ClassExports = objc_classes! {
             color_space,
             kCGImageByteOrder32Big | kCGImageAlphaPremultipliedLast
         );
+        CGColorSpaceRelease(env, color_space);
         env.objc.borrow_mut::<CALayerHostObject>(this).cg_context = Some(cg_context);
         cg_context
     } else {

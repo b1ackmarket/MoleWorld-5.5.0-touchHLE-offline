@@ -73,12 +73,12 @@ const TIME_TRAVEL_MAX_HOURS: i64 = 8_760;
 
 // ───────────────────────── 通用小工具 ─────────────────────────
 
-fn sel(env: &mut Environment, name: &str) -> SEL {
+pub(crate) fn sel(env: &mut Environment, name: &str) -> SEL {
     env.objc
         .register_host_selector(name.to_string(), &mut env.mem)
 }
 
-fn singleton(env: &mut Environment, class_name: &str, shared: &str) -> id {
+pub(crate) fn singleton(env: &mut Environment, class_name: &str, shared: &str) -> id {
     let cls = env.objc.get_known_class(class_name, &mut env.mem);
     if cls == nil {
         return nil;
@@ -88,7 +88,7 @@ fn singleton(env: &mut Environment, class_name: &str, shared: &str) -> id {
 }
 
 /// 读 ivar 槽里的运行时偏移;读到 0 或离谱的值就用静态偏移。
-fn ivar_offset(env: &Environment, slot: u32, expected: u32) -> u32 {
+pub(crate) fn ivar_offset(env: &Environment, slot: u32, expected: u32) -> u32 {
     let slot_ptr: ConstPtr<u32> = Ptr::from_bits(slot);
     let v: u32 = env.mem.read(slot_ptr);
     if v == 0 || v > 0x1000 {
@@ -98,7 +98,7 @@ fn ivar_offset(env: &Environment, slot: u32, expected: u32) -> u32 {
     }
 }
 
-fn read_id_at(env: &Environment, addr: u32) -> id {
+pub(crate) fn read_id_at(env: &Environment, addr: u32) -> id {
     let p: ConstPtr<u32> = Ptr::from_bits(addr);
     let v: u32 = env.mem.read(p);
     Ptr::from_bits(v)
@@ -117,7 +117,7 @@ fn is_kind_of(env: &mut Environment, obj: id, class_name: &str) -> bool {
     msg_send(env, (obj, s, cls))
 }
 
-fn running_scene(env: &mut Environment) -> id {
+pub(crate) fn running_scene(env: &mut Environment) -> id {
     let director = singleton(env, "CCDirector", "sharedDirector");
     if director == nil {
         return nil;
@@ -129,7 +129,7 @@ fn running_scene(env: &mut Environment) -> id {
 /// 当前正在显示的主村 VillageLayer;不在主村(标题、过场、黄金岛、节日村等)返回 nil。
 /// 取法:-[InGameScene init]@0x186a8 用 `addChild:VillageLayer z:0 tag:0` 挂村庄层,所以从运行中场景
 /// getChildByTag:0 取,再核对类型。刻意不用 [GameManager villageLayer]:离开主村后那个 ivar 可能是悬空指针。
-fn main_village_layer(env: &mut Environment) -> id {
+pub(crate) fn main_village_layer(env: &mut Environment) -> id {
     let scene = running_scene(env);
     if !is_kind_of(env, scene, "InGameScene") {
         return nil;
@@ -169,9 +169,14 @@ static STORY_REPLAY: AtomicBool = AtomicBool::new(false);
 /// curSection 就是 -[Story nextSection:] 在 0x113dc4 写入的参数,所以回放那一次推进的参数必然等于本值+1。
 static STORY_REPLAY_SECTION: AtomicI32 = AtomicI32::new(0);
 
-/// 见 mole_activity::wants。热路径:先读原子变量,平时恒为 false,不做字符串比较。
+/// 剧情回放保护是否开着(粗筛先看它,平时恒为 false,不做字符串比较)。
+pub fn story_replay_on() -> bool {
+    STORY_REPLAY.load(O)
+}
+
+/// 见 mole_activity::wants。只看类名和选择子,是否在回放由 [story_replay_on] 另判。
 pub fn wants(class_name: &str, sel_name: &str) -> bool {
-    STORY_REPLAY.load(O) && sel_name == "setNextStorySectionId:" && class_name == "UserInfoData"
+    sel_name == "setNextStorySectionId:" && class_name == "UserInfoData"
 }
 
 /// 见 mole_activity::intercept。
@@ -180,7 +185,7 @@ pub fn wants(class_name: &str, sel_name: &str) -> bool {
 /// 所以在回放期间只把「nextStep 那一个调用点」发来的这次 setter 吞掉(按 LR 精确匹配,其它调用者
 /// ——读档/存档/限时剧情等——一律放行),吞掉后立即清标志。这里不发任何宿主 msg_send,无需恢复寄存器。
 pub fn intercept(env: &mut Environment, class_name: &str, sel_name: &str) -> Option<bool> {
-    if !wants(class_name, sel_name) {
+    if !story_replay_on() || !wants(class_name, sel_name) {
         return None;
     }
     let lr = env.cpu.regs()[14] & !1u32;
@@ -491,7 +496,7 @@ const BANK_OBJECT_ID: i32 = 60004;
 const PLOT_OBJECT_IDS: [i32; 3] = [1001, 2001, 1010];
 
 /// [SceneMannager curSceneId](i8@0:4):1 = 主村,10 = 黄金岛,2 = 切场景过场;单例拿不到时 -1。
-fn scene_id(env: &mut Environment) -> i32 {
+pub(crate) fn scene_id(env: &mut Environment) -> i32 {
     let sm = singleton(env, "SceneMannager", "sharedManager");
     if sm == nil {
         return -1;
@@ -501,7 +506,7 @@ fn scene_id(env: &mut Environment) -> i32 {
 }
 
 /// [WrapperManager currentGameMode](i8@0:4);单例拿不到时 -1。
-fn wrapper_game_mode(env: &mut Environment) -> i32 {
+pub(crate) fn wrapper_game_mode(env: &mut Environment) -> i32 {
     let wm = singleton(env, "WrapperManager", "sharedManager");
     if wm == nil {
         return -1;
@@ -517,7 +522,7 @@ fn wrapper_game_mode(env: &mut Environment) -> i32 {
 /// -[FriendsVillageLayer goToHomeVillage] 先在 0x108d10 setGameMode:1 才回家加载,gameMode 门挡不住。
 /// 原版 -[GameData saveMapData:] 0x768f4/0x768fa、-[VillageMenuLayer onButtonFriendSelected:] 0x61624 都拿它当「加载中」门。
 /// 单例为 nil 按「加载中」算。
-fn main_map_loading(env: &mut Environment) -> bool {
+pub(crate) fn main_map_loading(env: &mut Environment) -> bool {
     let am = singleton(env, "ActorManager", "Instance");
     if am == nil {
         return true;
@@ -1591,7 +1596,7 @@ pub fn story_play(env: &mut Environment, section: i64) -> DevResult {
 /// 取 Story/storyLayer 的写法与 story_play 相同;不在主村时不碰 storyLayer(离开主村后那个 ivar 可能悬空),
 /// 直接视为没有剧情在进行。-[Story nextStep] 在 0x113ec8 先 endStory、再到 0x1142ee 推进进度,同一次调用内完成,
 /// 菜单点击插不进中间,所以两个标志都为 0 时,回放那一次推进要么已经发生,要么再也不会发生。
-fn story_in_progress(env: &mut Environment) -> bool {
+pub(crate) fn story_in_progress(env: &mut Environment) -> bool {
     if main_village_layer(env) == nil {
         return false;
     }
@@ -1853,9 +1858,10 @@ pub fn time_travel_hours(env: &mut Environment, hours: i64) -> DevResult {
 /// 存在这个旁路档(mole_activity.rs STATE_FILE,经 -[GameData pathForDataFile:]@0x75374 =
 /// NSSearchPathForDirectoriesInDomains(NSDocumentDirectory) 落在 Documents),漏掉它快照回滚后 userinfo 回到旧状态、
 /// 活动状态却停在最新,该领的奖励领不到或重复发。vip.dat 由 mole_items.rs SIDE_FILE 写,已在清单里。
+/// mole_divine.dat 要随人物和地图一起回滚，否则已领和待领的记录会错位。
 /// 刻意不收游戏自己的 3.dat(GameData.inappPurchaseInfo_ 内购交易记录)与 purchasereceipt.dat(购买凭证):
 /// 那是内购记账不是玩法进度,回滚它们只会让交易记录与贝壳数对不上。
-const SAVE_FILES: [&str; 12] = [
+const SAVE_FILES: [&str; 13] = [
     "userinfo.dat",
     "map.dat",
     "island_map.dat",
@@ -1869,6 +1875,7 @@ const SAVE_FILES: [&str; 12] = [
     "island_misc.dat",
     "vip.dat",
     "mole_activity.dat",
+    "mole_divine.dat",
 ];
 const SNAPSHOT_DIR: &str = "snapshots";
 const RESTORE_MARKER: &str = "RESTORE_PENDING";
@@ -1929,6 +1936,12 @@ fn local_timestamp() -> String {
 /// 复制到 <user_data>/snapshots/<时间戳>/。黄金岛上不做:岛档的完整落盘入口 island_flush 是
 /// mole_cheats 的私有函数(不归本包,不能调),而离岛时它会自动跑,所以要求先回主村。
 pub fn snapshot_save(env: &mut Environment) -> DevResult {
+    // [2026-10-06 第十轮 R10-B2] 快照目录(<user_data>/snapshots)不分单机/联机,而恢复只在单机做:联机时存的
+    //   快照(复制的是联机沙盒)下次单机「恢复快照」会被当成最新一份,整份覆盖单机档。与恢复口径一致,
+    //   联机模式不保存快照(联机存档以服务器为准)。
+    if env.options.network_access {
+        return Err("在线模式下存档以服务器为准,不支持保存快照(快照只用于单机存档)".to_string());
+    }
     if crate::mole_cheats::island_session_active() {
         return Err("请先回到主村再保存快照(离岛时岛档会自动完整落盘)".to_string());
     }
@@ -2287,8 +2300,268 @@ pub fn camera_center(env: &mut Environment) -> DevResult {
     }
     let s = sel(env, "resetPosAndZoom");
     let _: () = msg_send(env, (layer, s));
+    crate::mole_cheats::village_view_clamp(env, layer);
     log!("[MOLEDEV] VillageLayer resetPosAndZoom");
     Ok("视角已回到进村时的位置和缩放".to_string())
+}
+
+// ───────────────────────── 节点树 ─────────────────────────
+
+/// [2026-10-24 iPhone Duo] `dev tree`:把当前运行场景的 cocos2d 节点树打到日志(类名、tag、position、contentSize、
+/// scale、anchor、visible,子节点缩进),用于排查不同屏宽下的布局。只读 ivar、只发宿主实现的 count/objectAtIndex: 与
+/// runningScene,不跑游戏逻辑。最多打印 6 层、600 个节点。
+/// [2026-11-07] 场景树里第一个该类节点,找不到再查物件表,最后试类的单例(+sharedInstance / +shareInstance / +sharedManager / +shareManager)。
+fn node_or_singleton(env: &mut Environment, class_name: &str) -> id {
+    let director_class = env.objc.get_known_class("CCDirector", &mut env.mem);
+    let shared = sel(env, "sharedDirector");
+    let director: id = msg_send(env, (director_class, shared));
+    let running = sel(env, "runningScene");
+    let scene: id = if director == nil {
+        nil
+    } else {
+        msg_send(env, (director, running))
+    };
+    let found = find_node_by_class(env, scene, class_name, 0);
+    if found != nil {
+        return found;
+    }
+    let class = env.objc.get_known_class(class_name, &mut env.mem);
+    if class == nil {
+        return nil;
+    }
+    // 地图物件(店铺、餐厅等)不一定挂在场景树上,再查 [[ObjectManager sharedManager] objects]。
+    let om = node_or_singleton_via(env, "ObjectManager", "sharedManager");
+    if om != nil {
+        // objects 是「编号 → 物件」的字典,取它的值数组再逐个看。
+        let objects_sel = sel(env, "objects");
+        let all_sel = sel(env, "allValues");
+        let dict: id = msg_send(env, (om, objects_sel));
+        let objects: id = if dict == nil {
+            nil
+        } else {
+            msg_send(env, (dict, all_sel))
+        };
+        if objects != nil {
+            let count_sel = sel(env, "count");
+            let at_sel = sel(env, "objectAtIndex:");
+            let kind_sel = sel(env, "isKindOfClass:");
+            let n: u32 = msg_send(env, (objects, count_sel));
+            for i in 0..n {
+                let o: id = msg_send(env, (objects, at_sel, i));
+                let is_kind: bool = msg_send(env, (o, kind_sel, class));
+                if is_kind {
+                    return o;
+                }
+            }
+        }
+    }
+    // 淘米代码里单例取法不统一(MiniGameManager 是 +shareInstance,ObjectManager 是 +sharedManager),按常见几种依次试。
+    let responds = sel(env, "respondsToSelector:");
+    for accessor in ["sharedInstance", "shareInstance", "sharedManager", "shareManager"] {
+        let si = sel(env, accessor);
+        let has_singleton: bool = msg_send(env, (class, responds, si));
+        if has_singleton {
+            return msg_send(env, (class, si));
+        }
+    }
+    nil
+}
+
+/// [2026-12-13 第十九轮补查] 见 run_text_command 的 dev porter。底座格行列与精灵位置要发消息取,命令台在事件上下文里,可以发。
+fn porter_dump(env: &mut Environment) -> String {
+    let rows = crate::mole_cheats::porter_debug_raw(env);
+    if rows.is_empty() {
+        return "没有摆放器单例".to_string();
+    }
+    let line_sel = sel(env, "line");
+    let col_sel = sel(env, "column");
+    let pos_sel = sel(env, "position");
+    let mut parts = Vec::new();
+    for (name, porter, [state, prev, rx, ry], size, base, sprite, grab) in rows {
+        let (w, h) = (size.width, size.height);
+        let tile = if base != 0 {
+            let t: id = crate::mem::Ptr::from_bits(base);
+            let l: i32 = msg_send(env, (t, line_sel));
+            let c: i32 = msg_send(env, (t, col_sel));
+            format!("行{} 列{}", l, c)
+        } else {
+            "无".to_string()
+        };
+        let spr = if sprite != 0 {
+            let sp: id = crate::mem::Ptr::from_bits(sprite);
+            let p: crate::frameworks::core_graphics::CGPoint = msg_send(env, (sp, pos_sel));
+            let (x, y) = (p.x, p.y);
+            format!("({:.0},{:.0})", x, y)
+        } else {
+            "无".to_string()
+        };
+        parts.push(format!(
+            "{} {:#x} state={} prev={} putRef=({},{}) size=({:.0},{:.0}) 底座格={} 精灵={} 抓取记录={}",
+            name, porter, state, prev, rx, ry, w, h, tile, spr, grab
+        ));
+    }
+    parts.join(" | ")
+}
+
+/// [2026-11-07] 类的单例(按给定的类方法取)。
+fn node_or_singleton_via(env: &mut Environment, class_name: &str, accessor: &str) -> id {
+    let class = env.objc.get_known_class(class_name, &mut env.mem);
+    if class == nil {
+        return nil;
+    }
+    let s = sel(env, accessor);
+    msg_send(env, (class, s))
+}
+
+/// [2026-11-07] 见 run_text_command 的 show。
+fn show_with_target(env: &mut Environment, class_name: &str, target_class: &str, callback: &str) -> DevResult {
+    let obj = node_or_singleton(env, class_name);
+    if obj == nil {
+        return Err(format!("拿不到 {}", class_name));
+    }
+    let target = node_or_singleton(env, target_class);
+    if target == nil {
+        return Err(format!("拿不到 {}", target_class));
+    }
+    let show = sel(env, "showWithTarget:selector:");
+    let cb = sel(env, callback);
+    let _: () = msg_send(env, (obj, show, target, cb));
+    Ok(format!("已对 {} {:?} 发送 showWithTarget:{} {:?} selector:{}", class_name, obj, target_class, target, callback))
+}
+
+/// [2026-11-07] 见 run_text_command 的 invoke。
+fn invoke_on_node(env: &mut Environment, class_name: &str, selector: &str) -> DevResult {
+    let target = node_or_singleton(env, class_name);
+    if target == nil {
+        return Err(format!("场景里没有 {} 节点,物件表里也没有,也拿不到它的单例", class_name));
+    }
+    let s = sel(env, selector);
+    let responds = sel(env, "respondsToSelector:");
+    let ok: bool = msg_send(env, (target, responds, s));
+    if !ok {
+        return Err(format!("{} {:?} 不响应 {}", class_name, target, selector));
+    }
+    // 带一个参数的(按钮回调 onXxxSelected: 等)参数传 nil,不让 r2 留着上一次调用的值。
+    if selector.matches(':').count() == 1 && selector.ends_with(':') {
+        let _: () = msg_send(env, (target, s, nil));
+    } else {
+        let _: () = msg_send(env, (target, s));
+    }
+    Ok(format!("已对 {} {:?} 发送 {}", class_name, target, selector))
+}
+
+pub(crate) fn find_node_by_class(env: &mut Environment, node: id, class_name: &str, depth: u32) -> id {
+    if node == nil || depth > 14 {
+        return nil;
+    }
+    let isa = crate::objc::ObjC::read_isa(node, &env.mem);
+    if env.objc.try_get_class_name(isa) == Some(class_name) {
+        return node;
+    }
+    let children: id = match env
+        .objc
+        .object_lookup_ivar(&env.mem, node, &"children_".to_string())
+    {
+        Some(p) => Ptr::from_bits(env.mem.read(p.cast::<u32>().cast_const())),
+        None => nil,
+    };
+    if children == nil {
+        return nil;
+    }
+    let count_sel = sel(env, "count");
+    let at_sel = sel(env, "objectAtIndex:");
+    let n: u32 = msg_send(env, (children, count_sel));
+    for i in 0..n {
+        let child: id = msg_send(env, (children, at_sel, i));
+        let found = find_node_by_class(env, child, class_name, depth + 1);
+        if found != nil {
+            return found;
+        }
+    }
+    nil
+}
+
+pub fn dump_scene_tree(env: &mut Environment) -> DevResult {
+    let director_class = env.objc.get_known_class("CCDirector", &mut env.mem);
+    let shared = sel(env, "sharedDirector");
+    let director: id = msg_send(env, (director_class, shared));
+    if director == nil {
+        return Err("没有 CCDirector".to_string());
+    }
+    let running = sel(env, "runningScene");
+    let scene: id = msg_send(env, (director, running));
+    if scene == nil {
+        return Err("当前没有运行中的场景".to_string());
+    }
+    let mut count = 0u32;
+    dump_node(env, scene, 0, &mut count);
+    Ok(format!("节点树已写入日志,共 {} 个节点", count))
+}
+
+fn read_ivar_f32s(env: &Environment, obj: id, name: &str, n: u32) -> Vec<f32> {
+    match env.objc.object_lookup_ivar(&env.mem, obj, &name.to_string()) {
+        Some(ptr) => {
+            let base: ConstPtr<f32> = ptr.cast().cast_const();
+            (0..n).map(|i| env.mem.read(base + i)).collect()
+        }
+        None => vec![f32::NAN; n as usize],
+    }
+}
+
+fn dump_node(env: &mut Environment, node: id, depth: u32, count: &mut u32) {
+    if node == nil || depth > 12 || *count >= 2000 {
+        return;
+    }
+    *count += 1;
+    let isa = crate::objc::ObjC::read_isa(node, &env.mem);
+    let class = env.objc.try_get_class_name(isa).unwrap_or("?").to_string();
+    let pos = read_ivar_f32s(env, node, "position_", 2);
+    let size = read_ivar_f32s(env, node, "contentSize_", 2);
+    let scale = read_ivar_f32s(env, node, "scaleX_", 2);
+    let anchor = read_ivar_f32s(env, node, "anchorPoint_", 2);
+    let visible: u8 = env
+        .objc
+        .object_lookup_ivar(&env.mem, node, &"visible_".to_string())
+        .map(|p| env.mem.read(p.cast::<u8>().cast_const()))
+        .unwrap_or(1);
+    let tag: i32 = env
+        .objc
+        .object_lookup_ivar(&env.mem, node, &"tag_".to_string())
+        .map(|p| env.mem.read(p.cast::<i32>().cast_const()))
+        .unwrap_or(-1);
+    log!(
+        "[TREE] {}{} {:?} tag={} pos=({:.1},{:.1}) size=({:.1},{:.1}) scale=({:.2},{:.2}) anchor=({:.2},{:.2}){}",
+        "  ".repeat(depth as usize),
+        class,
+        node,
+        tag,
+        pos[0],
+        pos[1],
+        size[0],
+        size[1],
+        scale[0],
+        scale[1],
+        anchor[0],
+        anchor[1],
+        if visible == 0 { " [隐藏]" } else { "" }
+    );
+    let children: id = match env
+        .objc
+        .object_lookup_ivar(&env.mem, node, &"children_".to_string())
+    {
+        Some(p) => Ptr::from_bits(env.mem.read(p.cast::<u32>().cast_const())),
+        None => nil,
+    };
+    if children == nil {
+        return;
+    }
+    let count_sel = sel(env, "count");
+    let at_sel = sel(env, "objectAtIndex:");
+    let n: u32 = msg_send(env, (children, count_sel));
+    for i in 0..n.min(200) {
+        let child: id = msg_send(env, (children, at_sel, i));
+        dump_node(env, child, depth + 1, count);
+    }
 }
 
 // ───────────────────────── 选择子跟踪 ─────────────────────────
@@ -2367,6 +2640,58 @@ pub fn toggle_trace() -> DevResult {
     }
 }
 
+/// [2026-12-24 第二十轮] 消息直方图(`dev hist` 开,再发一次关并打印):数这段时间里每个 (类, 选择子) 各发了几次,
+/// 用来找每帧的大头。借用跟踪那条开关,关着时派发路径不多付任何代价。
+static HIST_ON: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static HIST: std::cell::RefCell<rustc_hash::FxHashMap<(u32, u32), u32>> = Default::default();
+    static HIST_SINCE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+
+/// 每条消息调一次,只在 trace_on() 为真时调。
+pub fn hist_count(class: id, selector: SEL) {
+    if HIST_ON.load(O) {
+        HIST.with(|h| *h.borrow_mut().entry((class.to_bits(), selector.to_bits())).or_insert(0) += 1);
+    }
+}
+
+fn toggle_hist(env: &mut Environment, rows_shown: usize) -> DevResult {
+    if !HIST_ON.load(O) {
+        HIST.with(|h| h.borrow_mut().clear());
+        HIST_SINCE.with(|s| s.set(Some(std::time::Instant::now())));
+        HIST_ON.store(true, O);
+        TRACE_ON.store(true, O);
+        return Ok("消息直方图:开始计数,再发一次停止并打印".to_string());
+    }
+    HIST_ON.store(false, O);
+    TRACE_ON.store(false, O);
+    let mut rows: Vec<((u32, u32), u32)> = HIST.with(|h| h.borrow_mut().drain().collect());
+    rows.sort_by_key(|&(key, n)| (std::cmp::Reverse(n), key));
+    let name = |env: &Environment, (class, sel): (u32, u32)| {
+        let class = env.objc.try_get_class_name(Ptr::from_bits(class)).unwrap_or("?");
+        let sel = env.mem.cstr_at_utf8(ConstPtr::<u8>::from_bits(sel)).unwrap_or("?");
+        format!("{} {}", class, sel)
+    };
+    let frames = rows
+        .iter()
+        .find(|&&(key, _)| name(env, key).ends_with(" drawScene"))
+        .map_or(1, |&(_, n)| n.max(1));
+    let total: u64 = rows.iter().map(|&(_, n)| u64::from(n)).sum();
+    let mut out = format!(
+        "[消息直方图] {:.1} 秒 {} 帧,每帧 {:.0} 条,共 {} 种",
+        HIST_SINCE.with(|s| s.get()).map_or(0.0, |s| s.elapsed().as_secs_f32()),
+        frames,
+        total as f64 / f64::from(frames),
+        rows.len()
+    );
+    for &(key, n) in rows.iter().take(rows_shown) {
+        out += &format!("\n{:9.1}  {}", f64::from(n) / f64::from(frames), name(env, key));
+    }
+    log!("{}", out);
+    Ok("消息直方图:已写进日志".to_string())
+}
+
 // ───────────────────────── 无头文本命令 ─────────────────────────
 
 /// [2026-09-25 第五轮遗留 WK99] `workers` 命令的用法提示。
@@ -2383,9 +2708,14 @@ fn parse_command_number<T: std::str::FromStr>(raw: &str, what: &str) -> Result<T
 /// 菜单加页、宽屏 --fill-screen 多出水平偏移,坐标就失效。这里按名字直接调菜单按钮背后的同一批函数:
 ///   dev fps | dev grid | dev center | dev speed <倍率> → toggle_fps / toggle_map_grid / camera_center / set_time_scale
 ///   dev trace | dev unlock | dev store | dev weather <类型> → toggle_trace / unlock_interaction / open_building_store / weather
+///   dev objs                                           → 对象表计数(ObjC::object_count,衡量触摸事件对象泄漏)
+///   dev pos <指针> <x> <y>                             → 把 dev tree 里的节点挪到指定位置(验证贴边、绕回逻辑)
+///   dev porter                                         → 两个摆放器的状态(state/putRef/底座格/物件精灵位置/抓取记录)
 ///   quest main|time|vip|island <任务号>                → quest_jump
 ///   story <段号>                                       → story_play
 ///   time <分钟>                                        → apply_time_minutes
+///   travel <小时>                                      → time_travel_hours(修改器「时间旅行」)
+///   summon <类名>                                      → mole_menu::summon_class(修改器「召唤」)
 ///   give <物品ID>                                      → mole_items::place_item(与召唤页、隐藏物品页同一入口)
 ///   island ff <分钟>                                   → island_fast_forward_minutes([2026-09-24 第四轮 K4 I4-05] 岛档计时快进,
 ///                                                        主村离线执行、先自动存快照,下次进岛生效)
@@ -2413,13 +2743,184 @@ pub fn run_text_command(env: &mut Environment, line: &str) -> DevResult {
                 set_time_scale(env, scale)
             }
             ["trace"] => toggle_trace(),
+            ["hist"] => toggle_hist(env, 80),
+            ["hist", rows] => toggle_hist(env, parse_command_number(rows, "行数")?),
+            ["tree"] => dump_scene_tree(env),
+            ["layers"] => Ok(crate::frameworks::core_animation::ca_eagl_layer::describe_layers(env)),
             ["unlock"] => unlock_interaction(env),
             ["store"] => open_building_store(env),
+            // [2026-12-24 第二十轮] 运行中改画布大小(要以 MOLE_TEST_CANVAS 启动),模拟折叠屏开合、分屏、iPad 窗口缩放。
+            ["canvas", w, h] => {
+                let w: u32 = parse_command_number(w, "宽")?;
+                let h: u32 = parse_command_number(h, "高")?;
+                if env.on_parent_stack_in_coroutine(|window, _| window.resize_test_canvas(w, h)) {
+                    Ok(format!("画布改成 {}x{}", w, h))
+                } else {
+                    Err("请用 MOLE_TEST_CANVAS=宽x高 启动游戏再用这条命令".to_string())
+                }
+            }
+            // [2026-12-24 第二十轮] 按指针(取自 dev tree)把节点挪到指定位置,直接验证贴边、绕回一类的逻辑。
+            ["pos", ptr, x, y] => {
+                let bits = u32::from_str_radix(ptr.trim_start_matches("0x"), 16)
+                    .map_err(|_| format!("指针「{}」不是合法的十六进制数", ptr))?;
+                let x: f32 = parse_command_number(x, "x")?;
+                let y: f32 = parse_command_number(y, "y")?;
+                let node: id = Ptr::from_bits(bits);
+                if node == nil
+                    || env.objc.get_host_object(node).is_none()
+                    || !env.objc.object_has_method_named(&env.mem, node, "setPosition:")
+                {
+                    return Err(format!("{} 不是能挪动的节点", ptr));
+                }
+                let set_pos = sel(env, "setPosition:");
+                let _: () = msg_send(env, (node, set_pos, crate::frameworks::core_graphics::CGPoint { x, y }));
+                Ok(format!("{} 已挪到 ({}, {})", ptr, x, y))
+            }
+            // [2026-11-07 第十九轮] 对象表计数(衡量触摸事件对象泄漏,见 ObjC::object_count)。
+            ["objs"] => Ok(format!("对象表 {} 个", env.objc.object_count())),
+            // [2026-12-14] 按类统计对象数,并列出比上一次调用增加最多的类(找泄漏)。
+            ["objhist"] => {
+                static PREV: std::sync::Mutex<Option<std::collections::HashMap<String, usize>>> =
+                    std::sync::Mutex::new(None);
+                let cur = env.objc.object_class_histogram(&env.mem);
+                let mut prev = PREV.lock().unwrap_or_else(|p| p.into_inner());
+                let mut out = format!("对象表 {} 个;", env.objc.object_count());
+                if let Some(old) = prev.as_ref() {
+                    let mut d: Vec<(i64, &String)> = cur
+                        .iter()
+                        .map(|(k, &v)| (v as i64 - *old.get(k).unwrap_or(&0) as i64, k))
+                        .filter(|(n, _)| *n != 0)
+                        .collect();
+                    d.sort_by(|a, b| b.0.cmp(&a.0));
+                    out.push_str(" 与上次相比:");
+                    for (n, k) in d.iter().take(12) {
+                        out.push_str(&format!(" {}{:+}", k, n));
+                    }
+                } else {
+                    out.push_str(" 已记基准,再调一次看增量");
+                }
+                // 完整清单另写一行,方便拿两次相同状态直接相减。
+                let mut all: Vec<_> = cur.iter().map(|(k, v)| format!("{}={}", k, v)).collect();
+                all.sort();
+                log!("[对象清单] {}", all.join(" "));
+                *prev = Some(cur);
+                // 新出现且还活着的字符串抽样(看泄漏的是什么内容)。
+                static SEEN: std::sync::Mutex<Option<std::collections::HashSet<u32>>> = std::sync::Mutex::new(None);
+                let ids = env.objc.object_ids();
+                let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(old) = seen.as_ref() {
+                    let mut n = 0;
+                    out.push_str(" 新字符串抽样:");
+                    for &o in ids.iter() {
+                        if n >= 60 {
+                            break;
+                        }
+                        if old.contains(&o.to_bits()) {
+                            continue;
+                        }
+                        let isa = crate::objc::ObjC::read_isa(o, &env.mem);
+                        if env.objc.try_get_class_name(isa) == Some("_touchHLE_NSString") {
+                            let v = crate::frameworks::foundation::ns_string::to_rust_string(env, o);
+                            let v = v.replace('\n', " ");
+                            out.push_str(&format!(" 「{}」", v.chars().take(30).collect::<String>()));
+                            n += 1;
+                        }
+                    }
+                }
+                *seen = Some(ids.iter().map(|o| o.to_bits()).collect());
+                Ok(out)
+            }
+            // [2026-12-24 第二十轮] 找没放掉的界面:比上一次调用多出来的 cocos2d 节点各自挂在哪个顶层节点下(带引用计数)。
+            ["roots"] => {
+                static SEEN: std::sync::Mutex<Option<std::collections::HashSet<u32>>> = std::sync::Mutex::new(None);
+                let node_cls = env.objc.get_known_class("CCNode", &mut env.mem);
+                let parent = ivar_offset(env, 0xb06eec, 212);
+                let ids = env.objc.object_ids();
+                let now: std::collections::HashSet<u32> = ids.iter().map(|o| o.to_bits()).collect();
+                let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+                let mut tops: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+                if let Some(old) = seen.as_ref() {
+                    for &o in ids.iter().filter(|o| !old.contains(&o.to_bits())) {
+                        let isa = crate::objc::ObjC::read_isa(o, &env.mem);
+                        if env.objc.try_get_class_name(isa).is_none() || !env.objc.class_is_subclass_of(isa, node_cls) {
+                            continue;
+                        }
+                        let mut top = o;
+                        for _ in 0..64 {
+                            let up = read_id_at(env, top.to_bits() + parent);
+                            if up == nil || !now.contains(&up.to_bits()) {
+                                break;
+                            }
+                            top = up;
+                        }
+                        *tops.entry(top.to_bits()).or_insert(0) += 1;
+                    }
+                }
+                // 多出来的数组/字典里,没有被任何容器装着的那些 = 漏的源头。
+                let mut held: std::collections::HashSet<u32> = std::collections::HashSet::new();
+                let mut fresh: Vec<(id, String, u32)> = Vec::new();
+                if let Some(old) = seen.as_ref() {
+                    let (count, at, keys, value) = (sel(env, "count"), sel(env, "objectAtIndex:"), sel(env, "allKeys"), sel(env, "objectForKey:"));
+                    for &o in ids.iter() {
+                        let isa = crate::objc::ObjC::read_isa(o, &env.mem);
+                        let class = env.objc.try_get_class_name(isa).unwrap_or("").to_string();
+                        let dict = match class.as_str() {
+                            "_touchHLE_NSArray" | "_touchHLE_NSMutableArray" => false,
+                            "_touchHLE_NSDictionary" | "_touchHLE_NSMutableDictionary" => true,
+                            _ => continue,
+                        };
+                        let list: id = if dict { msg_send(env, (o, keys)) } else { o };
+                        let n: u32 = msg_send(env, (list, count));
+                        for i in 0..n {
+                            let k: id = msg_send(env, (list, at, i));
+                            held.insert(k.to_bits());
+                            if dict {
+                                let v: id = msg_send(env, (o, value, k));
+                                held.insert(v.to_bits());
+                            }
+                        }
+                        if !old.contains(&o.to_bits()) {
+                            fresh.push((o, class, n));
+                        }
+                    }
+                }
+                fresh.retain(|(o, _, _)| !held.contains(&o.to_bits()));
+                fresh.sort_by_key(|&(_, _, n)| std::cmp::Reverse(n));
+                let mut boxes = format!(" ‖ 无人持有的新容器 {} 个:", fresh.len());
+                for (o, class, n) in fresh.iter().take(12) {
+                    let rc = env.objc.get_refcount(*o);
+                    let s = sel(env, "description");
+                    let d: id = msg_send(env, (*o, s));
+                    let d = crate::frameworks::foundation::ns_string::to_rust_string(env, d).replace('\n', " ");
+                    boxes.push_str(&format!(" [{}(引用{}) {}项 {}]", class, rc, n, d.chars().take(150).collect::<String>()));
+                }
+                *seen = Some(now);
+                let mut kinds: std::collections::HashMap<String, (usize, usize)> = std::collections::HashMap::new();
+                for (top, n) in tops {
+                    let top: id = Ptr::from_bits(top);
+                    let isa = crate::objc::ObjC::read_isa(top, &env.mem);
+                    let name = env.objc.try_get_class_name(isa).unwrap_or("?").to_string();
+                    let rc = env.objc.get_refcount(top);
+                    let e = kinds.entry(format!("{}(引用{})", name, rc)).or_insert((0, 0));
+                    e.0 += 1;
+                    e.1 += n;
+                }
+                let mut kinds: Vec<_> = kinds.into_iter().collect();
+                kinds.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
+                let mut out = String::from("新增节点的顶层:");
+                for (k, (tops, nodes)) in kinds.iter().take(24) {
+                    out.push_str(&format!(" {}×{} 共{}个节点;", k, tops, nodes));
+                }
+                out.push_str(&boxes);
+                Ok(out)
+            }
+            // [2026-12-13 第十九轮补查] 摆放器状态(判断物件落在哪一格、抓取偏移有没有复位;编辑菜单的坐标在自动挪位后不可靠)。
+            ["porter"] => Ok(porter_dump(env)),
             ["weather", k] => {
                 let kind: i64 = parse_command_number(k, "天气类型")?;
                 weather(env, kind)
             }
-            _ => Err("用法:dev fps | dev grid | dev center | dev speed <0.25..4> | dev trace | dev unlock | dev store | dev weather <类型>"
+            _ => Err("用法:dev fps | dev grid | dev center | dev tree | dev speed <0.25..4> | dev trace | dev unlock | dev store | dev objs | dev porter | dev weather <类型>"
                 .to_string()),
         },
         "quest" => match args.as_slice() {
@@ -2454,6 +2955,57 @@ pub fn run_text_command(env: &mut Environment, line: &str) -> DevResult {
                 apply_time_minutes(env, minutes)
             }
             _ => Err(format!("用法:time <分钟>(1..{})", TIME_SKIP_MAX_MINUTES)),
+        },
+        // [2026-10-28] 修改器「时间旅行」的命令行入口(测试惊吓盒子、水塔等按 getCurrentServerTime 计的冷却)。
+        "travel" => match args.as_slice() {
+            [h] => {
+                let hours: i64 = parse_command_number(h, "小时数")?;
+                time_travel_hours(env, hours)
+            }
+            _ => Err("用法:travel <小时>(同修改器「时间旅行」,只往前拨)".to_string()),
+        },
+        // [2026-10-28] 修改器「召唤」的命令行入口(无头测试打开旧活动等界面;与菜单同一个 summon_class,拒绝规则一致)。
+        // [2026-11-07] `invoke <类名> <无参方法>`:在当前场景树里找第一个该类的节点(找不到再试 +sharedInstance 单例),
+        // 给它发这个无参消息,走游戏自己的入口(如 invoke VillageMenuLayer onAddGoodsSelected 打开仓库)。测试用。
+        // [2026-12-13 第十九轮补查] `cheat <开关名>`:按名字切换修改器开关(同菜单里点一下),如 cheat fix_divine。
+        "cheat" => match args.as_slice() {
+            [key] => {
+                crate::mole_cheats::toggle(key);
+                Ok(format!("开关 {} 现在是 {}", key, if crate::mole_cheats::is_on(key) { "开" } else { "关" }))
+            }
+            _ => Err("用法:cheat <开关名>".to_string()),
+        },
+        "invoke" => match args.as_slice() {
+            [class, selector] => invoke_on_node(env, class, selector),
+            _ => Err("用法:invoke <类名> <无参方法>".to_string()),
+        },
+        // [2026-11-07] `show <抽屉类> <目标类> <回调方法>`:对抽屉(场景节点或单例)发 showWithTarget:目标 selector:回调,
+        // 目标同样按场景节点/单例找。如 show GoodsViewLayer ObjSelector onAddGoodsSelected 打开主村仓库。测试用。
+        // [2026-11-07] `stock <物品ID> <数量>`:照游戏自己的 -[ObjectManager addGoodsNumber:andCount:]@0x42ea0 往仓库加物品。测试用。
+        "stock" => match args.as_slice() {
+            [id_, n] => {
+                let item: i32 = parse_command_number(id_, "物品ID")?;
+                let count: i32 = parse_command_number(n, "数量")?;
+                let om = node_or_singleton_via(env, "ObjectManager", "sharedManager");
+                if om == nil {
+                    return Err("拿不到 ObjectManager".to_string());
+                }
+                let add = sel(env, "addGoodsNumber:andCount:");
+                let _: () = msg_send(env, (om, add, item, count));
+                Ok(format!("已往仓库加 {} 个物品 {}", count, item))
+            }
+            _ => Err("用法:stock <物品ID> <数量>".to_string()),
+        },
+        "show" => match args.as_slice() {
+            [class, target_class, callback] => show_with_target(env, class, target_class, callback),
+            _ => Err("用法:show <抽屉类> <目标类> <回调方法>".to_string()),
+        },
+        "summon" => match args.as_slice() {
+            [c] => {
+                crate::mole_menu::summon_class(env, c, 88888);
+                Ok(format!("已请求召唤 {}(结果见 [MOLEMENU] 日志/提示条)", c))
+            }
+            _ => Err("用法:summon <类名>(同修改器「召唤」)".to_string()),
         },
         "give" => match args.as_slice() {
             [id] => {
